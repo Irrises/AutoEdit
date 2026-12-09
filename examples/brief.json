@@ -1,0 +1,8 @@
+{
+  "theme": "Introduce the setting, follow one visible action from start to finish, then show its outcome.",
+  "target_seconds": 12,
+  "min_seconds": 8,
+  "max_seconds": 16,
+  "audio_policy": "original",
+  "speech_centric": false
+}

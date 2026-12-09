@@ -1,0 +1,4 @@
+include .env.example .gitignore
+include configs/experiment.yaml
+recursive-include examples *.json
+recursive-include tests *.py

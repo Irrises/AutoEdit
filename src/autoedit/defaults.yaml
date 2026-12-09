@@ -1,0 +1,92 @@
+schema_version: 1
+profile: local
+paths:
+  asset_root: raw
+  run_root: runs
+  project_database: runs/projects.sqlite
+  checkpoint_database: runs/checkpoints.sqlite
+output:
+  width: 1280
+  height: 720
+  fps_num: 30
+  fps_den: 1
+  video_codec: libx264
+  pixel_format: yuv420p
+  audio_codec: aac
+  audio_sample_rate: 48000
+  audio_channels: 2
+  missing_audio: silence
+models:
+  local:
+    protocol: chat_completions
+    base_url_env: AUTOEDIT_LOCAL_BASE_URL
+    model_env: AUTOEDIT_LOCAL_SERVED_MODEL
+    weights_id: Qwen/Qwen3.5-4B
+    context_tokens: 8192
+    max_output_tokens: 1536
+    max_images_per_request: 8
+    timeout_seconds: 120
+    max_concurrency: 1
+    request_extra:
+      chat_template_kwargs:
+        enable_thinking: false
+  api:
+    protocol_env: AUTOEDIT_API_PROTOCOL
+    base_url_env: AUTOEDIT_API_BASE_URL
+    model_env: AUTOEDIT_API_MODEL
+    api_key_env: AUTOEDIT_API_KEY
+    timeout_seconds: 120
+    max_output_tokens: 2048
+    retry_output_tokens: 8192 # Increase only after a provider explicitly reports truncation.
+profiles:
+  hybrid:
+    reason_backend: api
+    observe_backend: local
+    library_backend: local
+  local:
+    reason_backend: local
+    observe_backend: local
+    library_backend: local
+    allow_api_fallback: false
+  api:
+    evidence_windows: true
+    agents:
+      library: {model_env: AUTOEDIT_LIBRARY_MODEL}
+      director: {model_env: AUTOEDIT_DIRECTOR_MODEL}
+      retrieval: {model_env: AUTOEDIT_RETRIEVAL_MODEL}
+      editor: {model_env: AUTOEDIT_EDITOR_MODEL}
+      reviewer: {model_env: AUTOEDIT_REVIEWER_MODEL}
+    reason_backend: api
+    observe_backend: api
+    library_backend: api
+understanding:
+  detector: adaptive
+  coarse_window_seconds: 8
+  coarse_stride_seconds: 6
+  coarse_fps: 1
+  fine_fps: 4
+  image_long_edge: 512
+  max_images_per_request: 8
+  preserve_actual_source_timestamps: true
+  asr:
+    enabled: false # Enable for speech-centric tasks; do not invent transcripts.
+    implementation: faster_whisper
+    model: large-v3
+    device: cpu
+    compute_type: int8
+retrieval:
+  index: sqlite_fts5
+  chinese_tokenizer: jieba
+  max_tool_calls_per_task: 8
+  min_candidates: 1
+  max_candidates: 3
+  require_source_evidence: true
+budgets:
+  max_model_calls_per_run: 200 # Includes captions and nested observation calls.
+  max_business_tool_calls_per_run: 64
+  max_story_revisions: 2
+  max_patch_revisions: 2
+  max_review_repairs: 2
+  max_transient_retries: 2
+  wall_time_seconds: 3600
+  exhaustion_status: needs_review

@@ -1,0 +1,8 @@
+{
+  "theme": "Two-shot renderer check",
+  "fps": 30,
+  "shots": [
+    {"source_filename": "pattern", "source_start_frame": 30, "source_end_frame_exclusive": 60, "beat": "opening"},
+    {"source_filename": "pattern", "source_start_frame": 0, "source_end_frame_exclusive": 30, "beat": "return"}
+  ]
+}
