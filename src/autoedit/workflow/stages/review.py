@@ -5,13 +5,10 @@ import shutil
 from fractions import Fraction
 from pathlib import Path
 
-from ... import agents, task_edits
+from ... import agents
 from ...media import ingest, sample
 from ...project import span_seconds
-from ...schemas import (
-    EditProposal,
-    ReviewIssue,
-)
+from ...schemas import ReviewIssue
 from ...util import canonical, file_hash, write_json
 from ..context import RunContext
 from ..state import State
@@ -48,7 +45,7 @@ def reviewer(ctx: RunContext, state: State) -> dict:
         "sampled_output_frames": positions,
         "audio_listened": False,
         "sample_locations": [
-            {"output_frame": f, "slot": c.beat_id, "clip": c.clip_id}
+            {"output_frame": f, "beat_id": c.beat_id, "clip": c.clip_id}
             for f in positions
             for c in timeline.clips
             if c.output_start_frame <= f < c.output_end_frame
@@ -56,19 +53,6 @@ def reviewer(ctx: RunContext, state: State) -> dict:
         "video_transitions": "hard cuts",
         "edge_fade_ms_applies_to": "audio samples only",
     }
-    if state.get("intent", {}).get("mode") == "remove_freezes":
-        # Validate both the source complement and residual freezes on the encoded output.
-        if [clip.span for clip in timeline.clips] != [
-            clip.span for clip in EditProposal.model_validate(state["repair_proposal"]).clips
-        ]:
-            raise ValueError("Rendered edit differs from measured source repair")
-        checkdir = ctx.directory / f"review_v{timeline.version:03d}" / "freeze_check"
-        checkdir.mkdir(parents=True, exist_ok=True)
-        task_edits.detect_freezes(preview, span_seconds(preview, 0, preview.duration), checkdir)
-        residual = json.loads((checkdir / "freeze_ranges.json").read_text())["removed"]
-        context["residual_freezes"] = residual
-        if residual:
-            raise ValueError(f"Residual frozen output frames: {residual}")
     visual = agents.review(ctx.model, ctx.brief, timeline, context, evidence)
     issues = []
     for finding in visual.findings:
@@ -99,24 +83,16 @@ def reviewer(ctx: RunContext, state: State) -> dict:
     write_json(ctx.directory / "review.json", report)
     if blocking:
         repairs = state.get("repairs", 0)
-        mode = state.get("intent", {}).get("mode", "narrative")
         route = (
-            (
-                "director"
-                if mode == "narrative" and any(i.category == "content" for i in blocking)
-                else "editor"
-            )
+            ("director" if any(i.category == "content" for i in blocking) else "editor")
             if repairs < ctx.config.budgets.max_review_repairs
             else "stop"
         )
-        source_numbers = {
-            s["span"]["asset_id"]: s["number"]
-            for s in state.get("source_options", {}).get("sources", [])
-        }
         feedback = canonical(
             {
                 "previous_choices": [
-                    source_numbers.get(c.span.asset_id, c.span.asset_id) for c in timeline.clips
+                    {"clip": c.clip_id, "beat_id": c.beat_id, "span": c.span.model_dump()}
+                    for c in timeline.clips
                 ],
                 "findings": [i.model_dump(exclude={"evidence"}) for i in blocking],
             }

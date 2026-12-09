@@ -38,7 +38,7 @@ def edit(model, brief, story, packages, assets, feedback="", evidence=None):
         "Offset plus duration cannot exceed available_seconds. Engineering converts your seconds to source frame PTS. "
         "Use stable unique clip_ids and an existing beat_id. Include every beat. Do not repeat overlapping footage. "
         "Each chosen clip MUST include ALL its keep_offsets_seconds, with out point strictly after them. Leave a small handle around action. "
-        "Keep continuity, and order actions by visible chronology within a beat. Avoid reversing the order of source windows accidentally. "
+        "Follow the requested order and the plan. Use visible action continuity to guide cuts. "
         "Do not compute output positions. Respect each beat's min/max seconds AND total brief duration. "
         "Aim for target_seconds without filler. Compare labeled source frame strips where supplied.\nBrief="
         + canonical(brief)

@@ -4,9 +4,6 @@ from typing import TypedDict
 
 
 class State(TypedDict, total=False):
-    intent: dict
-    source_options: dict
-    repair_proposal: dict
     run_id: str
     status: str
     assets: list[dict]

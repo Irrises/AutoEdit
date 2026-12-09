@@ -1,9 +1,7 @@
 """Preprocessing nodes for the editing graph."""
 
-from ... import task_edits
 from ...media import ingest
 from ...project import span_seconds
-from ...schemas import OutputSpec
 from ...util import write_json
 from ..context import RunContext
 from ..state import State
@@ -31,25 +29,11 @@ def preprocess(ctx: RunContext, state: State) -> dict:
         if ctx.brief.audio_policy == "mute"
         else ctx.config.output
     )
-    intent = task_edits.interpret(ctx.model, ctx.brief, len(assets))
-    if intent.mode == "remove_freezes":
-        a = assets[0]
-        output = OutputSpec.model_validate(
-            {
-                **output.model_dump(),
-                "width": a.width,
-                "height": a.height,
-                "fps_num": a.fps.num,
-                "fps_den": a.fps.den,
-            }
-        )
     ctx.service.create(ctx.run_id, ctx.brief, output)
-    write_json(ctx.directory / "edit_intent.json", intent)
     write_json(ctx.directory / "assets.json", [a.model_dump() for a in assets])
     write_json(ctx.directory / "brief.json", ctx.brief)
     return {
         "assets": [a.model_dump() for a in assets],
         "spans": [s.model_dump() for s in spans],
         "status": "running",
-        "intent": intent.model_dump(),
     }

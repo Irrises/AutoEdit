@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autoedit-3090"
-version = "0.1.0"
+version = "0.2.0"
 description = "Evidence-backed video editing with versioned timelines and bounded agent workflows"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -23,7 +23,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff==0.14.8"]
+studio = ["starlette>=0.50,<2", "uvicorn>=0.30,<1"]
+dev = ["pytest>=8", "ruff==0.14.8", "starlette>=0.50,<2", "uvicorn>=0.30,<1"]
 
 [project.scripts]
 autoedit = "autoedit.cli:app"
@@ -32,7 +33,7 @@ autoedit = "autoedit.cli:app"
 where = ["src"]
 
 [tool.setuptools.package-data]
-autoedit = ["defaults.yaml"]
+autoedit = ["defaults.yaml", "studio/static/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

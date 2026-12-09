@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AutoEdit · 剪辑工作台</title>
+  <link rel="stylesheet" href="/static/studio.css">
+  <script defer src="/static/studio.js"></script>
+</head>
+<body>
+<header><div class="brand"><span class="mark" aria-hidden="true"></span>AutoEdit</div><span class="brand-sub">剪辑工作台</span><span id="profile" class="backend"></span></header>
+<main>
+  <section class="composer" aria-labelledby="create-heading">
+    <h1 id="create-heading">新建剪辑</h1>
+    <form id="edit">
+      <fieldset><legend>素材</legend>
+        <label class="drop" id="drop">
+          <span class="plus" aria-hidden="true">＋</span><strong>选择或拖入视频</strong>
+          <small>支持多文件 · 单个上传上限 2 GiB</small>
+          <input type="file" id="files" multiple accept="video/*,.mkv,.mts,.ts,.avi">
+        </label>
+        <label class="server" id="server-row" hidden>服务器素材<select id="library"><option value="">选择已有素材…</option></select></label>
+        <ol id="sources" aria-label="已选素材"></ol>
+      </fieldset>
+      <label class="field" for="brief">剪辑要求</label>
+      <textarea id="brief" required maxlength="16000" rows="4" placeholder="想让观众看到什么？可以描述要保留的画面、顺序、节奏和结尾。"></textarea>
+      <div class="settings">
+        <label>目标时长（秒）<input id="target" type="number" min="0.01" step="any" required placeholder="必填"></label>
+        <label>最短（秒）<input id="minimum" type="number" min="0.01" step="any" placeholder="同目标"></label>
+        <label>最长（秒）<input id="maximum" type="number" min="0.01" step="any" placeholder="同目标"></label>
+      </div>
+      <label class="audio"><input type="checkbox" id="mute"> 静音输出</label>
+      <p id="configuration" class="notice" hidden></p>
+      <button id="submit" class="primary" type="submit">开始剪辑 <span aria-hidden="true">→</span></button>
+      <p id="errors" role="alert" class="message"></p>
+    </form>
+  </section>
+  <section class="monitor" aria-labelledby="monitor-heading">
+    <div class="monitor-head"><h2 id="monitor-heading">监看</h2><span id="view-label">等待素材</span></div>
+    <div class="screen">
+      <div class="empty" id="empty"><i aria-hidden="true"></i><span>素材与成片预览</span></div>
+      <video id="player" controls playsinline preload="metadata" hidden></video>
+    </div>
+    <section class="run" aria-labelledby="status-heading">
+      <div class="run-head"><h2 id="status-heading">任务进度</h2><span id="state" role="status">尚未提交</span></div>
+      <div class="rail" aria-hidden="true"><div id="progress"></div></div>
+      <p id="detail">提交后可在这里查看运行阶段和成片。</p>
+      <a id="download" class="download" hidden download="final.mp4">下载 MP4 ↓</a>
+    </section>
+  </section>
+</main>
+</body>
+</html>

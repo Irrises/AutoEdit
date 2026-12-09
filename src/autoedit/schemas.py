@@ -127,7 +127,7 @@ class StoryBeat(Contract):
 
 class StoryPlan(Contract):
     rationale: str
-    beats: list[StoryBeat] = Field(min_length=3, max_length=10)
+    beats: list[StoryBeat] = Field(min_length=1, max_length=10)
 
     @model_validator(mode="after")
     def valid_beats(self):

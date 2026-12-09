@@ -13,6 +13,17 @@ python -m pip install -e '.[dev]'
 autoedit doctor
 ```
 
+## 本地工作台
+
+```bash
+python -m pip install -e '.[studio]'
+autoedit studio --profile api --port 8778
+```
+
+浏览器打开 `http://127.0.0.1:8778/`。可以从电脑上传视频，或用 `--media-dir /path/to/videos` 选择服务器已有素材。默认列出工作区 `raw/`。填写自由文本剪辑要求和目标时长，可选填最短、最长时长和静音。页面支持素材预览、运行进度、成片播放与下载。刷新浏览器后可找回这台浏览器最近提交的任务。
+
+模型配置与 CLI 共用。可先复制 `.env.example` 为 `.env` 并填写，或在启动时传入 `--env-file /path/to/.env`。服务只监听本机，远程使用时从自己的电脑执行 `ssh -N -L 8778:127.0.0.1:8778 用户名@服务器`。这是单用户工作台，一次处理一个任务。上传文件保存在 `runs/.studio/uploads/`，供后续恢复和反查使用。
+
 ## 两分钟验证时间线与渲染
 
 以下示例在本机生成 2 秒测试素材，按“后一秒、前一秒”的顺序拼接。可用它验证安装和时间映射，全程无模型请求。
@@ -57,7 +68,7 @@ autoedit run --profile api --run-id first-edit \
 - 可在第一次运行添加 `--stop-after commit`，随后执行 `autoedit resume --run first-edit`。恢复时沿用原工作区、配置与模型路由。定点修改使用 `autoedit revise`，历史版本渲染和回滚分别使用 `export`、`rollback`。
 - 默认读取当前工作区的 `configs/experiment.yaml`。安装为 wheel 后，也可以在其他工作目录使用内置默认配置。指定 `--config <工作区>/configs/<名称>.yaml` 时，路径及 .env 相对于该工作区解析。
 
-当前通用入口接收 1–20 个恒定帧率视频，总素材时长上限为 15 分钟。实现包含叙事重剪、全素材排序、分镜匹配和单源冻结片段移除。视觉审片抽查成片画面，音轨通过工程检查；语音理解、ASR 与听感评估尚未接入。
+当前通用入口接收 1–20 个恒定帧率视频，总素材时长上限为 15 分钟。导演根据用户要求和可见证据决定段落数、顺序与时长。每次自动剪辑都经过建库、规划、候选复查、时间线提交、渲染和审片。视觉审片抽查成片画面，音轨通过工程检查；语音理解、ASR 与听感评估尚未接入。
 
 ## 按模块开发
 
@@ -65,14 +76,16 @@ autoedit run --profile api --run-id first-edit \
 
 | 环节 | 实现 | 可用于对照的产物 |
 | --- | --- | --- |
-| 素材预处理 | `media/ingest.py` 注册素材和源时基；`task_edits.interpret` 识别任务约束 | assets.json、edit_intent.json |
+| 素材预处理 | `media/ingest.py` 注册素材和源时基，保存用户的 EditingBrief | assets.json、brief.json |
 | 视觉理解与建库 | `media/sampling.py` 选择证据帧；`library/windows.py` 建窗口库；`library/scenes.py` 建镜头库 | SQLite 内的 ClipMemory、证据图、asset_summaries.json |
 | 叙事规划与检索 | `agents/director.py` 分配叙事段落和时长；`agents/window_retrieval.py` 按窗口复查；`agents/retrieval.py` 实现主动检索子图 | story_plan.json、candidates.json |
-| 剪辑决策与提交 | `agents/editor.py` 提案；`task_edits.py` 处理整段选片与冻结修复；`editing.py` 校验候选范围和时长；`project.py` 提交版本 | editor_proposal.json、edit_plan.json、timeline_vNNN.json |
+| 剪辑决策与提交 | `agents/editor.py` 提案；`editing.py` 校验候选范围和时长；`project.py` 提交版本 | editor_proposal.json、edit_plan.json、timeline_vNNN.json |
 | 视频执行 | `media/render.py` 编译并运行 FFmpeg；`project.source_at_frame` 将输出帧反查到原片 | 预览 MP4、render_manifest.json |
 | 质量检查与返修 | `media/quality.py` 检查编码产物；`agents/reviewer.py` 检查内容；`workflow/stages/review.py` 选择返修或交付 | technical_report.json、review.json、final.mp4 |
 
-API 叙事路径默认使用窗口库；本地叙事路径默认使用镜头库和主动检索；整段排序和分镜匹配直接比较带标签的源镜头。基准实验沿用 `from autoedit.config import Config` 与 `from autoedit.pipeline import execute` 两个 Python 入口。接力专项返修代码隔离在 `experiments/relay.py`，保留原有 `relay-trial` 命令。
+API 配置默认使用窗口库，本地配置默认使用镜头库和主动检索。所有编辑请求共享同一张工作流图。上限为每个计划十个段落、每次提案三十个镜头，单段落也可提交。镜头须在已复查的候选区间内，自动草稿会校验时长和源区间重叠。成片采用直接切换，音频可保留原声或静音。
+
+Python 入口是 `autoedit.pipeline.execute`。上一版（`e9fd4bb`）含有专项任务路由，可在该提交复现旧实验或恢复其未完成的检查点。新版另起 run ID。独立冻结检测工具在 `media/freezes.py`；历史接力实验位于 `experiments/`，通用工作流不会调用它们。
 
 `schemas.py` 定义 EditingBrief、SourceSpan、Evidence、StoryPlan、CandidatePackage 和 TimelinePatch。替换模型协议时改 `protocols.py`；切换供应商和角色模型改 `config.py` 或 YAML；`models.py` 负责调用预算、重试、缓存与原始回复记录。比较 token 时可以读取 `runs/<run_id>/model_calls/` 下的 response.usage，并保留失败回复中的已消耗用量。
 
@@ -84,4 +97,4 @@ ruff format --check .
 python -m pytest -q
 ```
 
-工程测试使用临时生成的媒体。模型契约测试使用受控回复，覆盖角色路由、检索、整段选片约束、版本提交、切点映射、恢复与渲染。运行日志可能含素材路径、提示词和模型回复，均放在运行工作区。
+工程测试使用临时生成的媒体。模型契约测试使用受控回复，覆盖角色路由、检索、单段落多素材剪辑、版本提交、切点映射、恢复与渲染。浏览器接口测试使用临时工作区。运行日志可能含素材路径、提示词和模型回复，均放在运行工作区。

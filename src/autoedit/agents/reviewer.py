@@ -17,7 +17,7 @@ def review(model, brief, timeline, technical, evidence):
         "reviewer",
         "Review these actual rendered preview frames in output order against the brief. "
         "This is a sparse visual review: do not claim to have seen unsampled frames or heard audio. "
-        "Report a visible mismatch with an explicit required slot/shot constraint as blocking, naming the slot, "
+        "Report visible violations of an explicit user requirement as blocking. Identify the affected frames, "
         "the requirement and the observed discrepancy. Set explicit_requirement_violated true only with direct evidence "
         "of a definite violation. Use warning for genuine uncertainty. "
         "Frame PTS in the labels belong to the preview time_base supplied below. Every finding must reference valid "

@@ -243,7 +243,33 @@ def resume(
         raise typer.Exit(1)
 
 
-@app.command("relay-trial")
+@app.command()
+def studio(
+    port: int = typer.Option(8778, min=1, max=65535),
+    config: Path | None = None,
+    profile: str = "",
+    media_dir: Path | None = typer.Option(None, exists=True, file_okay=False),
+    env_file: Path | None = typer.Option(None, exists=True, dir_okay=False),
+):
+    """Open a local browser workbench for submitting briefs and reviewing finished edits."""
+    try:
+        import uvicorn
+
+        from .studio.server import create_app
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"starlette", "uvicorn"}:
+            raise
+        raise typer.BadParameter("Install the studio extra: pip install -e '.[studio]'") from exc
+    if env_file:
+        from dotenv import load_dotenv
+
+        load_dotenv(env_file, override=False)
+    app = create_app(Config(config, profile), media_dir=media_dir)
+    typer.echo(f"AutoEdit Studio: http://127.0.0.1:{port}/")
+    uvicorn.run(app, host="127.0.0.1", port=port)
+
+
+@app.command("relay-trial", hidden=True)
 def relay_trial(
     source: Path = typer.Option(...),
     request: str = typer.Option(...),

@@ -1,12 +1,11 @@
 from pathlib import Path
 
 import httpx
-import pytest
 
-from autoedit import task_edits
 from autoedit.config import Config
 from autoedit.editing import fit_exact_frames
 from autoedit.media import ingest, render
+from autoedit.media.freezes import detect_freezes
 from autoedit.models import ModelClient
 from autoedit.project import ProjectService, span_seconds
 from autoedit.schemas import (
@@ -14,6 +13,7 @@ from autoedit.schemas import (
     Candidate,
     CandidatePackage,
     Clip,
+    Contract,
     EditingBrief,
     EditProposal,
     OutputSpec,
@@ -22,40 +22,6 @@ from autoedit.schemas import (
 )
 from autoedit.store import Store
 from autoedit.util import command
-
-
-@pytest.mark.parametrize(
-    "mode,slots,invalid,valid",
-    [
-        ("order_all", [], [1, 2], [3, 1, 2]),
-        ("match_slots", ["left", "right"], [1, 1], [3, 2]),
-    ],
-)
-def test_whole_source_contract(mode, slots, invalid, valid):
-    class CheckChoices:
-        def ask(self, role, prompt, schema, images, validate):
-            with pytest.raises(ValueError):
-                validate(schema(order=invalid, rationale="invalid"))
-            result = schema(order=valid, rationale="visible evidence")
-            validate(result)
-            return result
-
-    options = {
-        "sources": [
-            {"number": i, "span": {"asset_id": str(i), "in_pts": 2, "out_pts": 11}}
-            for i in (1, 2, 3)
-        ],
-        "sheets": [],
-    }
-    proposal = task_edits.select_whole(
-        CheckChoices(),
-        task_edits.EditIntent(mode=mode, slots=slots),
-        EditingBrief(theme="test"),
-        options,
-        "",
-    )
-    assert [c.span.asset_id for c in proposal.clips] == list(map(str, valid))
-    assert all((c.span.in_pts, c.span.out_pts) == (2, 11) for c in proposal.clips)
 
 
 def test_repair_removes_duplicate_hold_and_preserves_ntsc_clock(tmp_path):
@@ -82,7 +48,7 @@ def test_repair_removes_duplicate_hold_and_preserves_ntsc_clock(tmp_path):
     store = Store(tmp_path / "store.db")
     asset = ingest(src, tmp_path / "assets", store)
     full = span_seconds(asset, 0, asset.duration)
-    proposed = task_edits.detect_freezes(asset, full, tmp_path)
+    proposed = detect_freezes(asset, full, tmp_path)
     assert len(proposed.clips) == 1
     kept = (proposed.clips[0].span.out_pts - asset.start_pts) * asset.time_base.value
     assert 1.9 < float(kept) < 2.1
@@ -166,7 +132,12 @@ def test_truncated_response_and_invalid_choice_retry_within_budget(tmp_path, mon
             raise ValueError("Select the supplied source 1")
 
     client = ModelClient(cfg, store, "test", tmp_path / "calls")
-    result = client.ask("editor", "Order these sources", task_edits.SourceOrder, validate=check)
+
+    class Choice(Contract):
+        order: list[int]
+        rationale: str
+
+    result = client.ask("editor", "Order these sources", Choice, validate=check)
     assert result.order == [1] and limits == [2048, 4096, 4096]
     assert store.stats("test")["model_calls"] == 3
     store.close()

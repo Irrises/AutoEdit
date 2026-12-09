@@ -1,5 +1,7 @@
 """Planning nodes for the editing graph."""
 
+from pathlib import Path
+
 from ... import agents
 from ...agents.window_retrieval import retrieve as retrieve_windows
 from ...schemas import Asset, RetrievalTask, SourceSpan, StoryPlan
@@ -9,10 +11,15 @@ from ..state import State
 
 
 def director(ctx: RunContext, state: State) -> dict:
-    if state.get("intent", {}).get("mode", "narrative") != "narrative":
-        return {"story_round": state.get("story_round", 0) + 1}
     story = agents.direct(
-        ctx.model, ctx.brief, ctx.store.memories(state["library"]), state.get("feedback", "")
+        ctx.model,
+        ctx.brief,
+        ctx.store.memories(state["library"]),
+        state.get("feedback", ""),
+        sources={
+            a["asset_id"]: Path(name).name
+            for a, name in zip(state["assets"], ctx.manifest["inputs"], strict=True)
+        },
     )
     round_no = state.get("story_round", 0) + 1
     write_json(ctx.directory / f"story_plan_{round_no:02d}.json", story)
@@ -21,8 +28,6 @@ def director(ctx: RunContext, state: State) -> dict:
 
 
 def retrieval(ctx: RunContext, state: State) -> dict:
-    if state.get("intent", {}).get("mode", "narrative") != "narrative":
-        return {"route": "editor", "status": "running"}
     story = StoryPlan.model_validate(state["story"])
     packages = []
     used = []

@@ -1,5 +1,7 @@
 """Topic-independent visual indexing and retrieval for long raw footage."""
 
+from pathlib import Path
+
 from pydantic import Field
 
 from ..library.windows import contact_sheet
@@ -39,6 +41,7 @@ def retrieve(model, store, brief, story, library, assets, directory):
                 a.asset_id,
                 round(float((m.span.in_pts - a.start_pts) * a.time_base.value), 2),
                 round(float((m.span.out_pts - m.span.in_pts) * a.time_base.value), 3),
+                Path(a.path).name,
                 m.observation.description,
             ]
         )
@@ -51,7 +54,7 @@ def retrieve(model, store, brief, story, library, assets, directory):
         query = (
             "Select 1–3 source windows to inspect for this beat. Adjacent windows may preserve an action. "
             "Choose enough usable, distinct coverage for the required shot duration. Return [] if absent. "
-            "Include alternatives when uncertain. Each index row gives ID, asset, start, available seconds and description. "
+            "Include alternatives when uncertain. Each index row gives ID, asset, start, available seconds, filename and description. "
             "For beats longer than one window, select multiple usable windows to satisfy the beat minimum. FTS is only a hint. "
             "Avoid competing with other beats for the same footage when possible. "
             + canonical(
