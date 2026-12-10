@@ -10,11 +10,11 @@ from ..schemas import (
     Contract,
     Evidence,
     Observation,
-    SourceSpan,
 )
 from ..util import canonical, digest, file_hash, write_json
+from .shots import ShotDetector, shot_windows
 
-BANK_VERSION = "visual-windows-v2"
+BANK_VERSION = "shot-windows-v3"
 
 
 class WindowNote(Contract):
@@ -59,6 +59,33 @@ def contact_sheet(rows, folder, width=320):
 
 
 def build_bank(config, store, model, assets, spans, directory):
+    cfg = config.data["understanding"]
+    if cfg.get("asr", {}).get("enabled"):
+        raise NotImplementedError("Speech recognition has not been implemented")
+    detector = ShotDetector(cfg, config.root)
+    max_seconds = cfg.get("max_window_seconds", 16)
+    cache_dir = config.path_for("run_root") / "shot_cache"
+    partitions = []
+    segmentation = []
+    for asset, region in zip(assets, spans, strict=True):
+        cuts, windows = shot_windows(
+            asset, region, detector.source_cuts(asset, cache_dir), max_seconds
+        )
+        partitions.append(windows)
+        segmentation.append(
+            {
+                "source_span": region.model_dump(),
+                "cut_pts": cuts,
+                "windows": [w.model_dump() for w in windows],
+            }
+        )
+    manifest = {
+        "detector": detector.name,
+        "detector_identity": detector.identity,
+        "max_window_seconds": max_seconds,
+        "assets": segmentation,
+    }
+    write_json(directory / "segmentation.json", manifest)
     provider = config.backend("library", "library")
     library = digest(
         [
@@ -67,20 +94,13 @@ def build_bank(config, store, model, assets, spans, directory):
             provider["base_url"],
             provider["protocol"],
             [a.sha256 for a in assets],
-            [s.model_dump() for s in spans],
+            manifest,
         ]
     )
     existing = {m.memory_id: m for m in store.memories(library)}
     root = config.path_for("run_root") / "visual_bank" / library
     memories = []
-    for asset, region in zip(assets, spans):
-        # Work on the native frame grid even for fractional frame rates.
-        step = int(1 / asset.fps.value / asset.time_base.value)
-        width = max(1, round(16 * asset.fps.value)) * step
-        windows = [
-            SourceSpan(asset_id=asset.asset_id, in_pts=p, out_pts=min(p + width, region.out_pts))
-            for p in range(region.in_pts, region.out_pts, width)
-        ]
+    for asset, windows in zip(assets, partitions, strict=True):
         for page in range(0, len(windows), 5):
             pending = {}
             for window in windows[page : page + 5]:

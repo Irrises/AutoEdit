@@ -12,6 +12,7 @@ from ..schemas import (
     Contract,
 )
 from ..util import canonical, digest, write_json
+from .memory import overview
 
 
 class Choices(Contract):
@@ -32,25 +33,26 @@ class Inspections(Contract):
 def retrieve(model, store, brief, story, library, assets, directory):
     memories = sorted(store.memories(library), key=lambda m: (m.span.asset_id, m.span.in_pts))
     by_id = {m.memory_id: m for m in memories}
-    summaries = []
+    summaries = {}
     for m in memories:
         a = assets[m.span.asset_id]
-        summaries.append(
-            [
-                m.memory_id,
-                a.asset_id,
-                round(float((m.span.in_pts - a.start_pts) * a.time_base.value), 2),
-                round(float((m.span.out_pts - m.span.in_pts) * a.time_base.value), 3),
-                Path(a.path).name,
-                m.observation.description,
-            ]
-        )
+        summaries[m.memory_id] = [
+            m.memory_id,
+            a.asset_id,
+            round(float((m.span.in_pts - a.start_pts) * a.time_base.value), 2),
+            round(float((m.span.out_pts - m.span.in_pts) * a.time_base.value), 3),
+            Path(a.path).name,
+            m.observation.description[:650],
+        ]
     packages = []
     # Windows previously considered are a hint only; the editor enforces true source overlap.
     recommended = []
     for beat in story.beats:
         folder = directory / ("beat_" + digest(beat.beat_id)[:10])
         top = [m.memory_id for m in store.search(library, beat.query)]
+        # Search the entire bank, then fit the hits and a chronological overview in one prompt.
+        other_ids = [mid for mid in by_id if mid not in top]
+        visible = set(top + overview(other_ids, 24 - len(top)))
         query = (
             "Select 1–3 source windows to inspect for this beat. Adjacent windows may preserve an action. "
             "Choose enough usable, distinct coverage for the required shot duration. Return [] if absent. "
@@ -62,7 +64,7 @@ def retrieve(model, store, brief, story, library, assets, directory):
                     brief=brief.model_dump(),
                     story=story.model_dump(),
                     beat=beat.model_dump(),
-                    index=summaries,
+                    index=[row for mid, row in summaries.items() if mid in visible],
                     keyword_hits=top,
                     previously_recommended=recommended,
                 )
@@ -70,8 +72,8 @@ def retrieve(model, store, brief, story, library, assets, directory):
         )
         choices = model.ask("retrieval", query, Choices)
         ids = list(dict.fromkeys(choices.window_ids))
-        if any(mid not in by_id for mid in ids):
-            raise ValueError("Retrieval selected an unregistered window")
+        if any(mid not in visible for mid in ids):
+            raise ValueError("Retrieval selected a window outside the supplied index")
         store.consume(model.run_id, "tool", model.config.budgets)
         candidates = []
         if ids:

@@ -2,7 +2,9 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
+from uuid import uuid4
 
 
 def canonical(value):
@@ -26,9 +28,22 @@ def file_hash(path):
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(json.loads(canonical(value)), ensure_ascii=False, indent=2) + "\n")
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps(json.loads(canonical(value)), ensure_ascii=False, indent=2) + "\n"
+        )
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError as exc:
+                # Windows readers can briefly hold the destination without FILE_SHARE_DELETE.
+                if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                    raise
+                time.sleep(0.01 * 2**attempt)
+    finally:
+        tmp.unlink(missing_ok=True)
     return str(path)
 
 

@@ -49,7 +49,6 @@ profiles:
     library_backend: local
     allow_api_fallback: false
   api:
-    evidence_windows: true
     agents:
       library: {model_env: AUTOEDIT_LIBRARY_MODEL}
       director: {model_env: AUTOEDIT_DIRECTOR_MODEL}
@@ -61,6 +60,8 @@ profiles:
     library_backend: api
 understanding:
   detector: adaptive
+  transnetv2_weights: null # Local TensorFlow SavedModel directory when detector is transnetv2.
+  max_window_seconds: 16
   coarse_window_seconds: 8
   coarse_stride_seconds: 6
   coarse_fps: 1

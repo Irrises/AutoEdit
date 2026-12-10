@@ -37,9 +37,10 @@ def execute(
     manifest_path = directory / "run_manifest.json"
     if resume:
         manifest = json.loads(manifest_path.read_text())
-        if manifest.get("workflow_version") != 2:
+        if manifest.get("workflow_version") != 3:
+            revision = "ce1e01c" if manifest.get("workflow_version") == 2 else "e9fd4bb"
             raise ValueError(
-                "Legacy checkpoint: use AutoEdit e9fd4bb to resume it, or start a new run ID"
+                f"Legacy checkpoint: use AutoEdit {revision} to resume it, or start a new run ID"
             )
         if manifest["config_digest"] != digest(config.snapshot()):
             raise ValueError(
@@ -50,7 +51,7 @@ def execute(
             raise ValueError("Run already exists; use resume")
         brief = EditingBrief.model_validate_json(Path(brief_path).read_text())
         manifest = {
-            "workflow_version": 2,
+            "workflow_version": 3,
             "run_id": run_id,
             "brief": brief.model_dump(),
             "inputs": [str(Path(p).resolve(strict=True)) for p in inputs],

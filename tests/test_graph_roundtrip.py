@@ -15,14 +15,21 @@ from autoedit.store import Store
 from autoedit.util import command
 
 
-@pytest.mark.parametrize("entry", ["cli", "studio"])
-def test_free_brief_commit_resume_and_trace(tmp_path, monkeypatch, entry):
+@pytest.mark.parametrize(
+    ("entry", "profile"),
+    [("cli", "local"), ("cli", "api"), ("cli", "hybrid"), ("studio", "local")],
+)
+def test_free_brief_commit_resume_and_trace(tmp_path, monkeypatch, entry, profile):
     monkeypatch.chdir(tmp_path)
     cfg = Config()
     assert cfg.root == tmp_path
     # Use a real project config so a fresh Config can resume the same checkpoint.
     settings = cfg.data
-    settings["profiles"]["local"]["evidence_windows"] = True
+    settings["profile"] = profile
+    monkeypatch.setenv("AUTOEDIT_API_BASE_URL", "https://fixture.invalid/v1")
+    monkeypatch.setenv("AUTOEDIT_API_KEY", "fixture")
+    monkeypatch.setenv("AUTOEDIT_API_PROTOCOL", "responses")
+    monkeypatch.setenv("AUTOEDIT_API_MODEL", "fixture-api")
     settings["output"].update(width=160, height=90)
     path = tmp_path / "configs" / "experiment.yaml"
     path.parent.mkdir()
@@ -172,6 +179,9 @@ def test_free_brief_commit_resume_and_trace(tmp_path, monkeypatch, entry):
             )
     assert roles == [*before_review, "reviewer"]
     assert done["status"] == "complete" and done["artifact"]["technical_passed"]
+    segmentation = json.loads(Path(done["directory"], "library", "segmentation.json").read_text())
+    assert segmentation["detector"] == "adaptive"
+    assert all(asset["windows"] == [asset["source_span"]] for asset in segmentation["assets"])
     assert Path(done["directory"], "final.mp4").is_file()
     store = Store(Config().path_for("project_database"))
     try:

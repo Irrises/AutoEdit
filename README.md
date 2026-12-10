@@ -70,6 +70,20 @@ autoedit run --profile api --run-id first-edit \
 
 当前通用入口接收 1–20 个恒定帧率视频，总素材时长上限为 15 分钟。导演根据用户要求和可见证据决定段落数、顺序与时长。每次自动剪辑都经过建库、规划、候选复查、时间线提交、渲染和审片。视觉审片抽查成片画面，音轨通过工程检查；语音理解、ASR 与听感评估尚未接入。
 
+### 素材选取前的镜头检测
+
+`local`、`api` 和 `hybrid` 共享镜头检测、窗口建库、检索和候选复查。模型路由由 profile 决定。默认使用 PySceneDetect 的 AdaptiveDetector 在原片帧率下检测切点，按切点划分可选片段，再把长镜头分成约 16 秒的窗口。导演按 brief 安排素材顺序，剪辑器在已复查的窗口内决定入点和出点。
+
+在 YAML 的 `understanding` 中配置所有 profile 共用的 `detector` 和 `max_window_seconds`。三种检测设置如下。
+
+| detector | 使用条件 |
+| --- | --- |
+| `adaptive`（默认） | 使用项目已有的 CPU 依赖，可直接运行。 |
+| `transnetv2` | 安装上游的 TensorFlow 版 Python 包 `transnetv2`、TensorFlow 和 `ffmpeg-python`。将 `transnetv2_weights` 指向含 `saved_model.pb` 和 `variables/` 的本地权重目录，可填写相对于工作区的路径。见 [官方推理说明](https://github.com/soCzech/TransNetV2/tree/master/inference)。 |
+| `none` | 使用相同窗长和后续流程，适合做关闭镜头检测的消融。 |
+
+每次运行的 `library/segmentation.json` 记录源时间戳切点和窗口区间。镜头边界按素材内容与检测器身份缓存，神经检测器的身份包含权重摘要。不同模型可以复用同一组边界，各自生成视觉描述。
+
 ## 按模块开发
 
 下表的路径相对于 [src/autoedit](src/autoedit)。工作流节点接收每次运行的 `RunContext` 和可持久化的 `State`，返回本次更新的状态字段。改算法时可从对应实现入手；改阶段之间的依赖或返修方向时再改 [graph.py](src/autoedit/workflow/graph.py)。
@@ -77,15 +91,15 @@ autoedit run --profile api --run-id first-edit \
 | 环节 | 实现 | 可用于对照的产物 |
 | --- | --- | --- |
 | 素材预处理 | `media/ingest.py` 注册素材和源时基，保存用户的 EditingBrief | assets.json、brief.json |
-| 视觉理解与建库 | `media/sampling.py` 选择证据帧；`library/windows.py` 建窗口库；`library/scenes.py` 建镜头库 | SQLite 内的 ClipMemory、证据图、asset_summaries.json |
-| 叙事规划与检索 | `agents/director.py` 分配叙事段落和时长；`agents/window_retrieval.py` 按窗口复查；`agents/retrieval.py` 实现主动检索子图 | story_plan.json、candidates.json |
+| 视觉理解与建库 | `library/shots.py` 检测切点并划定窗口，`media/sampling.py` 选择证据帧，`library/windows.py` 建库 | segmentation.json、SQLite 内的 ClipMemory、证据图、asset_summaries.json |
+| 叙事规划与检索 | `agents/director.py` 分配叙事段落和时长，`agents/window_retrieval.py` 检索和复查窗口 | story_plan.json、candidates.json |
 | 剪辑决策与提交 | `agents/editor.py` 提案；`editing.py` 校验候选范围和时长；`project.py` 提交版本 | editor_proposal.json、edit_plan.json、timeline_vNNN.json |
 | 视频执行 | `media/render.py` 编译并运行 FFmpeg；`project.source_at_frame` 将输出帧反查到原片 | 预览 MP4、render_manifest.json |
 | 质量检查与返修 | `media/quality.py` 检查编码产物；`agents/reviewer.py` 检查内容；`workflow/stages/review.py` 选择返修或交付 | technical_report.json、review.json、final.mp4 |
 
-API 配置默认使用窗口库，本地配置默认使用镜头库和主动检索。所有编辑请求共享同一张工作流图。上限为每个计划十个段落、每次提案三十个镜头，单段落也可提交。镜头须在已复查的候选区间内，自动草稿会校验时长和源区间重叠。成片采用直接切换，音频可保留原声或静音。
+每个计划最多十个段落，每次提案最多三十个镜头，单段落也可提交。镜头须在已复查的候选区间内，自动草稿会校验时长和源区间重叠。成片采用直接切换，音频可保留原声或静音。
 
-Python 入口是 `autoedit.pipeline.execute`。上一版（`e9fd4bb`）含有专项任务路由，可在该提交复现旧实验或恢复其未完成的检查点。新版另起 run ID。独立冻结检测工具在 `media/freezes.py`；历史接力实验位于 `experiments/`，通用工作流不会调用它们。
+Python 入口是 `autoedit.pipeline.execute`。新版另起 run ID。恢复旧实验时，按 profile 分流的 v2 检查点使用提交 `ce1e01c`，带专项任务路由的更早版本使用 `e9fd4bb`。独立冻结检测工具在 `media/freezes.py`，历史接力实验位于 `experiments/`。
 
 `schemas.py` 定义 EditingBrief、SourceSpan、Evidence、StoryPlan、CandidatePackage 和 TimelinePatch。替换模型协议时改 `protocols.py`；切换供应商和角色模型改 `config.py` 或 YAML；`models.py` 负责调用预算、重试、缓存与原始回复记录。比较 token 时可以读取 `runs/<run_id>/model_calls/` 下的 response.usage，并保留失败回复中的已消耗用量。
 

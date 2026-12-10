@@ -32,7 +32,14 @@ class Config:
             self.path = requested.absolute()
             self.root = self.path.parent.parent.resolve()
         load_dotenv(self.root / ".env", override=False)
-        self.data = yaml.safe_load(self.path.read_text())
+        contents = self.path.read_text(encoding="utf-8")
+        # Git on Windows can check out the shipped config symlink as a text file.
+        if (
+            self.path.name == "experiment.yaml"
+            and contents.strip() == "../src/autoedit/defaults.yaml"
+        ):
+            contents = (self.path.parent / contents.strip()).read_text(encoding="utf-8")
+        self.data = yaml.safe_load(contents)
         if self.data.get("schema_version") != 1:
             raise ValueError("Unsupported configuration version")
         self.profile = profile or self.data["profile"]
