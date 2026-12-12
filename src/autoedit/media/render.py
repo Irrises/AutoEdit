@@ -1,11 +1,11 @@
 """Render a committed timeline with FFmpeg."""
 
-import json
 from fractions import Fraction
 from pathlib import Path
 
-from ..util import command, digest, file_hash, write_json
+from ..util import cached_record, command, digest, file_hash, write_json
 from .quality import technical_check
+from .sampling import seek_before
 
 
 def render(timeline, store, directory):
@@ -14,14 +14,29 @@ def render(timeline, store, directory):
     out = directory / f"preview_v{timeline.version:03d}.mp4"
     manifest_path = directory / "render_manifest.json"
     version = command(["ffmpeg", "-version"]).stdout.splitlines()[0]
-    render_key = digest([timeline.model_dump(), version, "render-v3"])
-    if out.exists() and manifest_path.exists() and (directory / "technical_report.json").exists():
-        manifest = json.loads(manifest_path.read_text())
-        check = json.loads((directory / "technical_report.json").read_text())
+    assets = {
+        aid: store.asset(aid, timeline.project_id)
+        for aid in dict.fromkeys(c.span.asset_id for c in timeline.clips)
+    }
+    for asset in assets.values():
+        if file_hash(asset.path) != asset.sha256:
+            raise ValueError("Source content changed since ingest")
+    render_key = digest([timeline.model_dump(), version, "render-v5"])
+    if out.is_file():
+        manifest = cached_record(manifest_path)
+        check = cached_record(directory / "technical_report.json")
         if (
-            manifest["render_key"] == render_key
-            and manifest["sha256"] == file_hash(out)
-            and check.get("checks", {}).get("cfr_pts_grid")
+            manifest.get("render_key") == render_key
+            and manifest.get("path") == str(out)
+            and manifest.get("sha256") == file_hash(out)
+            and isinstance(check.get("checks"), dict)
+            and check["checks"].get("cfr_pts_grid")
+            and check.get("passed")
+            and manifest.get("technical_passed")
+            and check.get("timeline_version")
+            == manifest.get("timeline_version")
+            == timeline.version
+            and check.get("preview_sha256") == manifest["sha256"]
         ):
             store.db.execute(
                 "UPDATE render_queue SET state='done' WHERE project=? AND version=?",
@@ -32,22 +47,20 @@ def render(timeline, store, directory):
     spec = timeline.output
     fps = Fraction(spec.fps_num, spec.fps_den)
     for index, clip in enumerate(timeline.clips):
-        asset = store.asset(clip.span.asset_id)
-        if file_hash(asset.path) != asset.sha256:
-            raise ValueError("Source content changed since ingest")
-        start = float((clip.span.in_pts - asset.start_pts) * asset.time_base.value)
+        asset = assets[clip.span.asset_id]
         duration = float((clip.span.out_pts - clip.span.in_pts) * asset.time_base.value)
         output_seconds = float(clip.duration_frames / fps)
         samples = round(clip.output_end_frame * 48000 / fps) - round(
             clip.output_start_frame * 48000 / fps
         )
-        key = digest([asset.sha256, clip.model_dump(), spec.model_dump(), version, "segment-v2"])
+        key = digest([asset.sha256, clip.model_dump(), spec.model_dump(), version, "segment-v4"])
         segment = directory / f"segment_{index:03d}_{key[:10]}.mov"
         marker = segment.with_suffix(".json")
+        record = cached_record(marker)
         cached = (
-            segment.exists()
-            and marker.exists()
-            and json.loads(marker.read_text()).get("sha256") == file_hash(segment)
+            segment.is_file()
+            and record.get("key") == key
+            and record.get("sha256") == file_hash(segment)
         )
         if not cached:
             args = [
@@ -59,7 +72,8 @@ def render(timeline, store, directory):
                 "-threads",
                 "2",
                 "-ss",
-                f"{start:.9f}",
+                seek_before(asset, clip.span.in_pts),
+                "-copyts",
                 "-i",
                 asset.path,
             ]
@@ -67,7 +81,8 @@ def render(timeline, store, directory):
             if not has_audio and spec.missing_audio != "mute":
                 args += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
             vf = (
-                f"trim=duration={duration:.9f},setpts=PTS-STARTPTS,fps={fps},"
+                f"trim=start_pts={clip.span.in_pts}:end_pts={clip.span.out_pts},"
+                f"setpts=PTS-STARTPTS,fps={fps},"
                 f"scale={spec.width}:{spec.height}:force_original_aspect_ratio=decrease,"
                 f"pad={spec.width}:{spec.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
                 f"tpad=stop_mode=clone:stop_duration=0.1,trim=end_frame={clip.duration_frames}"
@@ -76,12 +91,23 @@ def render(timeline, store, directory):
             if spec.missing_audio != "mute":
                 ai = "0:a:0" if has_audio else "1:a:0"
                 fade = min(clip.edge_fade_ms / 1000, output_seconds / 2)
+                # Preserve the original attack for intact clips. A partial edit starts
+                # on the requested video timestamp even if the audio track starts earlier.
+                audio_trim = f"duration={duration:.9f}"
+                if has_audio and (clip.span.in_pts, clip.span.out_pts) != (
+                    asset.start_pts,
+                    asset.end_pts,
+                ):
+                    begin = float(clip.span.in_pts * asset.time_base.value)
+                    audio_trim = f"start={begin:.9f}:end={begin + duration:.9f}"
                 filters += (
-                    f";[{ai}]atrim=duration={duration:.9f},asetpts=PTS-STARTPTS,aresample=48000,"
+                    f";[{ai}]atrim={audio_trim},asetpts=PTS-STARTPTS,aresample=48000,"
                     f"aformat=sample_fmts=s16:channel_layouts=stereo,volume={clip.gain},apad,"
-                    f"atrim=end_sample={samples},"
-                    f"afade=t=in:d={fade:.6f},afade=t=out:st={output_seconds - fade:.6f}:d={fade:.6f}[a]"
+                    f"atrim=end_sample={samples}"
                 )
+                if fade > 0:
+                    filters += f",afade=t=in:d={fade:.6f},afade=t=out:st={output_seconds - fade:.6f}:d={fade:.6f}"
+                filters += "[a]"
             args += ["-filter_complex_threads", "1", "-filter_complex", filters, "-map", "[v]"]
             if spec.missing_audio != "mute":
                 args += ["-map", "[a]", "-c:a", "pcm_s16le"]

@@ -155,3 +155,34 @@ def test_relay_lookup_and_render_queue(setup):
         ).fetchone()[0]
         == 1
     )
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"), [("fixed", (1280, 720)), ("match_selected_sources", (1920, 1080))]
+)
+def test_output_canvas_depends_on_selected_clips_and_declared_policy(setup, policy, expected):
+    store, svc = setup
+    alternative = store.asset("a").model_copy(
+        update={"asset_id": "unused", "sha256": "other", "width": 1200, "height": 720}
+    )
+    store.register(alternative)
+    svc.create(
+        policy,
+        EditingBrief(theme="Select clips", min_seconds=1, target_seconds=3, max_seconds=6),
+        OutputSpec(canvas_policy=policy),
+    )
+    tl = svc.commit(policy, insert())
+    assert (tl.output.width, tl.output.height) == expected
+    patch = TimelinePatch(
+        base_version=1,
+        operation_id="mixed",
+        operations=[
+            {
+                "kind": "replace",
+                "clip_id": "one",
+                "span": {"asset_id": "unused", "in_pts": 5000, "out_pts": 65000},
+            }
+        ],
+    )
+    mixed = svc.commit(policy, patch)
+    assert (mixed.output.width, mixed.output.height) == (1280, 720)

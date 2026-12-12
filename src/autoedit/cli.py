@@ -112,7 +112,7 @@ def replay(
         min_seconds=max(0.01, duration - 1),
         max_seconds=min(90, duration + 1),
     )
-    service.create(run_id, brief, cfg.output)
+    service.create(run_id, brief, cfg.output, assets=assets.values())
     patch = TimelinePatch(
         base_version=0,
         operation_id="import-legacy-v1",
@@ -122,7 +122,7 @@ def replay(
     write_json(directory / "brief.json", brief)
     write_json(directory / "edit_plan.json", patch)
     write_json(directory / "timeline_v001.json", timeline)
-    write_json(directory / "config.json", cfg.snapshot())
+    write_json(directory / "config.json", cfg.snapshot(resolve_agents=False))
     write_json(
         directory / "replay_import.json",
         {

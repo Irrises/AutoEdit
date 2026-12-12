@@ -98,7 +98,9 @@ def test_active_retrieval_rejects_then_requeries(tmp_path, monkeypatch):
                 }
             )
 
-    monkeypatch.setattr("autoedit.agents.retrieval.sample", lambda *args, **kwargs: [evidence])
+    monkeypatch.setattr(
+        "autoedit.agents.retrieval.select_frames", lambda *args, **kwargs: [evidence]
+    )
     service = ProjectService(store)
     service.create(
         "p",
@@ -269,7 +271,7 @@ def test_model_failure_is_bounded_and_never_falls_back(tmp_path, monkeypatch):
     store.close()
 
 
-def test_director_rejects_infeasible_duration_allocation():
+def test_director_repairs_infeasible_duration_without_reprompting():
     class PlanningFixture:
         config = SimpleNamespace(budgets=Budgets())
         calls = 0
@@ -297,4 +299,8 @@ def test_director_rejects_infeasible_duration_allocation():
     result = agents.direct(
         fixture, EditingBrief(theme="test", target_seconds=10, min_seconds=8, max_seconds=12), []
     )
-    assert fixture.calls == 2 and sum(b.min_seconds for b in result.beats) == 6
+    assert fixture.calls == 1
+    assert (
+        sum(b.min_seconds for b in result.beats) <= 10 <= sum(b.max_seconds for b in result.beats)
+    )
+    assert [b.beat_id for b in result.beats] == ["0", "1", "2"]

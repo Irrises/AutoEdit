@@ -2,14 +2,92 @@
 
 import re
 from fractions import Fraction
+from pathlib import Path
 from statistics import median
 
-from ..project import round_frames
+from ..project import round_frames, validate_span
 from ..schemas import Clip, EditProposal, SourceSpan
 from ..util import command, write_json
 
+# Select this operation only for an explicit request to remove a local hold.
+# Code blocks describe output formats and must not be interpreted as edit instructions.
+_HOLD = (
+    r"\b(?:freezes?|frozen (?:frames?|sections?|stretches?|segments?|parts?)|"
+    r"freeze[- ]frames?|(?:redundant|repeat(?:ed)?|duplicat(?:e|ed)) frames?)\b"
+    r"|(?:卡住|卡顿|定格|冻结)(?:的)?(?:画面|部分|片段|区间|帧)?|重复帧"
+)
+_REMOVE = (
+    r"\b(?:remove|delete|drop|cut(?: out)?|trim(?: out)?|excise|edit out|take out)\b"
+    r"|去掉|去除|移除|删除|剔除|剪掉|剪除|切除"
+)
+_NEGATION = r"\b(?:do not|don't|never|avoid|without)\b|不要|不用|不许|禁止"
+_ADDITIONAL_EDIT = (
+    r"\b(?:reorder|resequence|narrate|color[- ]grade)\b|"
+    r"\b(?:add|insert|create|make)\s+(?:an? |the )?"
+    r"(?:highlight|montage|music|titles?|subtitles?|voiceover)|"
+    r"重排|重新排序|蒙太奇|添加配乐|加字幕|添加字幕|生成旁白|制作集锦|调色"
+)
+_KEEP_HOLD = (
+    r"\b(?:keep|preserve|retain|insert|create|add)\s+(?:the |some |any |an? )?"
+    r"(?:intentional |deliberate )?(?:freez|froz|duplicat|repeated)|"
+    r"(?:保留|添加|加入|制作)[^，。；,;]{0,8}(?:定格|重复帧|冻结|卡顿)"
+)
 
-def detect_freezes(asset, span, directory):
+
+def requires_freeze_removal(brief):
+    """Recognize an explicit local repair, leaving composite edits to the general workflow."""
+    text = "\n".join([brief.theme, *brief.required]).casefold().replace("’", "'")
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    forbidden = " ".join(brief.forbidden).casefold()
+    if re.search(_HOLD, forbidden) and re.search(_REMOVE, forbidden):
+        return False
+    requested = False
+    for clause in re.split(r"[.;!?,，。！？；、\n]+", text):
+        if re.search(_KEEP_HOLD, clause):
+            return False
+        if re.search(_ADDITIONAL_EDIT, clause) and not re.search(_NEGATION, clause):
+            return False
+        hold = re.search(_HOLD, clause)
+        action = re.search(_REMOVE, clause)
+        if not (hold and action):
+            continue
+        if re.search(_NEGATION, clause[: action.start()]):
+            return False
+        if action.end() <= hold.start():
+            between = clause[action.end() : hold.start()].strip()
+            if action.group().isascii():
+                modifiers = {
+                    "the",
+                    "all",
+                    "any",
+                    "every",
+                    "each",
+                    "both",
+                    "of",
+                    "these",
+                    "those",
+                    "accidental",
+                    "unwanted",
+                    "sustained",
+                    "redundant",
+                    "long",
+                    "detected",
+                }
+                requested |= all(word in modifiers for word in between.split())
+            else:
+                requested |= len(between) <= 12 and not re.search(r"然后|接着|再把", between)
+        elif hold.end() <= action.start():
+            # e.g. “find the frozen segments and cut them out”, or “把冻结的帧剪掉”.
+            requested |= not action.group().isascii() or bool(
+                re.match(r"\s+(?:them|these|those|it)\b", clause[action.end() :])
+            )
+    return requested
+
+
+def freeze_keep_clips(asset, span, directory):
+    """Detect holds and build their chronological complement on the source frame grid."""
+    validate_span(asset, span)
+    directory = Path(directory)
     # Keep the first still frame. A freeze ending at EOF has no freeze_end in FFmpeg.
     log = command(
         [
@@ -89,6 +167,7 @@ def detect_freezes(asset, span, directory):
                 Clip(
                     clip_id=f"keep-{cursor}",
                     beat_id="preserve_source",
+                    edge_fade_ms=0,
                     span=SourceSpan(
                         asset_id=asset.asset_id,
                         in_pts=asset.start_pts + cursor * step,
@@ -111,7 +190,44 @@ def detect_freezes(asset, span, directory):
             "noise_db": -52,
         },
     )
+    return clips
+
+
+def detect_freezes(asset, span, directory):
+    """Compatibility entry point for callers that expect a bounded editing proposal."""
     return EditProposal(
         rationale="Preserve source order and subtract sustained near-identical decoded frame runs.",
-        clips=clips,
+        clips=freeze_keep_clips(asset, span, directory),
     )
+
+
+def executed_freeze_cuts(asset, span, clips):
+    """Read source-frame gaps from the accepted single-source, chronological edit."""
+    validate_span(asset, span)
+    step = int(1 / asset.fps.value / asset.time_base.value)
+    cursor = span.in_pts
+    removed = []
+
+    def add_gap(start, end):
+        if start < end:
+            removed.append(
+                {
+                    "type": "duplicated",
+                    "start_frame": (start - asset.start_pts) // step,
+                    "end_frame": (end - asset.start_pts) // step,
+                }
+            )
+
+    if not clips:
+        raise ValueError("Freeze repair has no retained source frames")
+    for clip in clips:
+        kept = clip.span
+        validate_span(asset, kept)
+        if not cursor <= kept.in_pts < kept.out_pts <= span.out_pts:
+            raise ValueError(
+                "Freeze repair requires ordered, nonoverlapping clips in the source span"
+            )
+        add_gap(cursor, kept.in_pts)
+        cursor = kept.out_pts
+    add_gap(cursor, span.out_pts)
+    return {"glitches": removed}

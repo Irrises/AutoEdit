@@ -22,6 +22,8 @@ from starlette.staticfiles import StaticFiles
 from ..pipeline import execute
 from ..schemas import Contract, EditingBrief
 from ..util import write_json
+from ..workflow.operations import needs_speech_analysis, resolve_operation
+from .jobs import job_detail, job_summary, media_file, read_record
 
 STATIC = Path(__file__).with_name("static")
 VIDEO = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".ts", ".mts"}
@@ -64,34 +66,39 @@ def create_app(config, media_dir=None):
         raise HTTPException(400, "无效素材引用")
 
     async def preview_source(request):
-        return FileResponse(resolve_source(request.query_params.get("ref", "")))
+        path = resolve_source(request.query_params.get("ref", ""))
+        mime = {".ts": "video/mp2t", ".mts": "video/mp2t"}.get(path.suffix.lower())
+        return FileResponse(path, media_type=mime, headers={"X-Content-Type-Options": "nosniff"})
 
-    def model_error():
+    def model_info():
         try:
-            for capability, role in (
-                ("library", "library"),
-                ("reason", "director"),
-                ("reason", "retrieval"),
-                ("observe", "retrieval"),
-                ("reason", "editor"),
-                ("observe", "reviewer"),
-            ):
-                config.backend(capability, role)
+            routes = config.resolved_agents()
         except ValueError as exc:
-            return str(exc)
-        return ""
+            return {}, str(exc)
+        return {
+            role: {"model": route["model"], "provider": route["name"]}
+            for role, route in routes.items()
+        }, ""
 
     async def home(request):
         return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
 
-    async def workspace(request):
+    def workspace(request):
         sources = sorted(
             str(p.relative_to(library))
             for p in library.rglob("*")
             if p.suffix.lower() in VIDEO and p.is_file() and p.resolve().is_relative_to(library)
         )
+        routes, error = model_info()
         return JSONResponse(
-            {"profile": config.profile, "model_error": model_error(), "library": sources}
+            {
+                "profile": config.profile,
+                "model_error": error,
+                "models": routes,
+                "output": config.output.model_dump(),
+                "library": sources,
+            },
+            headers={"Cache-Control": "no-store"},
         )
 
     def verify_post(request):
@@ -149,19 +156,36 @@ def create_app(config, media_dir=None):
 
     async def submit(request):
         verify_post(request)
-        if issue := model_error():
-            raise HTTPException(503, issue)
         try:
             spec = JobRequest.model_validate(await request.json())
         except ValueError as exc:
             raise HTTPException(422, "请检查素材、剪辑要求和时长范围") from exc
         if not spec.brief.theme.strip() or len(set(spec.sources)) != len(spec.sources):
             raise HTTPException(422, "请输入剪辑要求并移除重复素材")
+        try:
+            operation = resolve_operation(spec.brief, len(spec.sources))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if operation != "remove_freezes" and not needs_speech_analysis(spec.brief):
+            _, issue = model_info()
+            if issue:
+                raise HTTPException(503, issue)
         paths = [resolve_source(ref) for ref in spec.sources]
+        if len(set(paths)) != len(paths):
+            raise HTTPException(422, "请移除重复素材")
         job_id = str(uuid4())
         folder = jobs / job_id
         folder.mkdir(parents=True, mode=0o700)
-        write_json(folder / "brief.json", spec.brief)
+        write_json(folder / "brief.json", spec.brief.model_dump(exclude_unset=True))
+        write_json(
+            folder / "sources.json",
+            {
+                "items": [
+                    {"name": path.name, "ref": ref}
+                    for path, ref in zip(paths, spec.sources, strict=True)
+                ]
+            },
+        )
         write_json(folder / "status.json", {"status": "queued"})
         # Keep the active index on the event loop. On restart, persisted unfinished jobs
         # become interrupted and can be resumed using the ordinary CLI checkpoint.
@@ -177,36 +201,30 @@ def create_app(config, media_dir=None):
             raise HTTPException(404, "未找到此任务")
         return job_id, folder, root / job_id
 
-    async def status(request):
-        job_id, folder, directory = lookup(request)
-        result = json.loads((folder / "status.json").read_text())
-        report = directory / "run_report.json"
-        if report.exists():
-            record = json.loads(report.read_text())
-            result.update(
-                status=record["status"], detail=record.get("error") or record.get("feedback", "")
-            )
-        elif job_id not in active and result["status"] in {"queued", "running"}:
-            result.update(
-                status="interrupted", detail="服务已重启。有检查点的任务可用 autoedit resume 恢复。"
-            )
-        progress = directory / "progress.json"
-        if progress.exists():
-            result["stage"] = json.loads(progress.read_text())["stage"]
-        result["id"] = job_id
-        result["video"] = (
-            f"/api/jobs/{job_id}/video"
-            if result["status"] == "complete" and (directory / "final.mp4").is_file()
-            else None
-        )
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    def history(request):
+        folders = [
+            p.parent
+            for p in jobs.glob("*/brief.json")
+            if re.fullmatch(r"[a-f0-9-]{36}", p.parent.name)
+            and (p.parent / "status.json").is_file()
+        ]
+        folders.sort(key=lambda p: (p / "brief.json").stat().st_mtime, reverse=True)
+        recent = [job_summary(p, root / p.name, active) for p in folders[:30]]
+        return JSONResponse({"jobs": recent}, headers={"Cache-Control": "no-store"})
 
-    async def video(request):
+    def status(request):
+        _, folder, directory = lookup(request)
+        return JSONResponse(
+            job_detail(folder, directory, active), headers={"Cache-Control": "no-store"}
+        )
+
+    def video(request):
         _, _, directory = lookup(request)
-        path = directory / "final.mp4"
-        if not path.is_file() or not (directory / "run_report.json").is_file():
-            raise HTTPException(404, "尚未交付成片")
-        return FileResponse(path, media_type="video/mp4")
+        kind = request.path_params["kind"]
+        path = media_file(directory, read_record(directory / "run_report.json"), kind)
+        if not path:
+            raise HTTPException(404, "没有可用的对应版本视频")
+        return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
 
     async def error(request, exc):
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
@@ -217,9 +235,10 @@ def create_app(config, media_dir=None):
             Route("/api/workspace", workspace),
             Route("/api/source", preview_source),
             Route("/api/uploads", upload, methods=["POST"]),
+            Route("/api/jobs", history),
             Route("/api/jobs", submit, methods=["POST"]),
             Route("/api/jobs/{job:uuid}", status),
-            Route("/api/jobs/{job:uuid}/video", video),
+            Route("/api/jobs/{job:uuid}/{kind}", video),
             Mount("/static", app=StaticFiles(directory=STATIC)),
         ],
         middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])],

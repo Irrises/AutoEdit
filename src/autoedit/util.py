@@ -25,6 +25,15 @@ def file_hash(path):
     return h.hexdigest()
 
 
+def cached_record(path):
+    """Treat missing or malformed *rebuildable* JSON as a miss. Never use for project state."""
+    try:
+        record = json.loads(Path(path).read_bytes())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

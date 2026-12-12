@@ -47,16 +47,23 @@ class ProjectService:
     def __init__(self, store):
         self.store = store
 
-    def create(self, project_id, brief: EditingBrief, output: OutputSpec):
+    def create(self, project_id, brief: EditingBrief, output: OutputSpec, *, assets=()):
         with self.store.transaction():
             row = self.store.db.execute(
                 "SELECT brief,output FROM projects WHERE id=?", (project_id,)
             ).fetchone()
-            if row and (row[0] != canonical(brief) or row[1] != canonical(output)):
+            if row and (
+                EditingBrief.model_validate_json(row[0]) != brief
+                or OutputSpec.model_validate_json(row[1]) != output
+            ):
                 raise ValueError("Project ID already belongs to a different brief/specification")
             self.store.db.execute(
                 "INSERT OR IGNORE INTO projects(id,brief,output) VALUES (?,?,?)",
                 (project_id, canonical(brief), canonical(output)),
+            )
+            self.store.db.executemany(
+                "INSERT OR IGNORE INTO project_assets VALUES (?,?,?)",
+                [(project_id, a.asset_id, canonical(a)) for a in assets],
             )
 
     def current(self, project_id, version=None):
@@ -90,8 +97,10 @@ class ProjectService:
             raise ValueError("Timeline needs nonempty clips with unique stable IDs")
         cursor = 0
         placed = []
+        dimensions = set()
         for clip in clips:
-            asset = self.store.asset(clip.span.asset_id)
+            asset = self.store.asset(clip.span.asset_id, project_id)
+            dimensions.add((asset.width, asset.height))
             validate_span(asset, clip.span)
             duration = (clip.span.out_pts - clip.span.in_pts) * asset.time_base.value
             frames = round_frames(duration * Fraction(spec.fps_num, spec.fps_den))
@@ -110,6 +119,10 @@ class ProjectService:
             )
             cursor += frames
         seconds = Fraction(cursor * spec.fps_den, spec.fps_num)
+        if spec.canvas_policy == "match_selected_sources" and len(dimensions) == 1:
+            width, height = next(iter(dimensions))
+            if width % 2 == 0 and height % 2 == 0:
+                spec = spec.model_copy(update={"width": width, "height": height})
         if not Fraction(str(brief.min_seconds)) <= seconds <= Fraction(str(brief.max_seconds)):
             raise ValueError(
                 f"Duration {float(seconds):.3f}s outside brief [{brief.min_seconds},{brief.max_seconds}]"
@@ -181,6 +194,11 @@ class ProjectService:
                 elif op.kind == "replace":
                     clip.span = op.span
             result = self.compile(project_id, clips, current.version + 1, patch.operation_id)
+            # Manual patches can introduce previously unused sources.
+            self.store.db.executemany(
+                "INSERT OR IGNORE INTO project_assets SELECT ?,id,body FROM assets WHERE id=?",
+                [(project_id, aid) for aid in {clip.span.asset_id for clip in clips}],
+            )
             self.store.db.execute(
                 "INSERT INTO timelines VALUES (?,?,?)",
                 (project_id, result.version, canonical(result)),
@@ -237,7 +255,7 @@ def source_at_frame(timeline, store, frame):
     if not 0 <= frame < timeline.total_frames:
         raise ValueError("Output frame outside timeline")
     clip = next(c for c in timeline.clips if frame < c.output_end_frame)
-    asset = store.asset(clip.span.asset_id)
+    asset = store.asset(clip.span.asset_id, timeline.project_id)
     step = int(1 / asset.fps.value / asset.time_base.value)
     # fps=30 rounds each input timestamp to the nearest output tick and takes
     # the last source frame assigned to a tick at or before this frame.

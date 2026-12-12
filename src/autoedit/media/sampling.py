@@ -1,35 +1,100 @@
 """Extract frames and proxies with source evidence."""
 
-import json
 import re
 from pathlib import Path
+from uuid import uuid4
 
 from ..project import validate_span
 from ..schemas import Evidence
-from ..util import command, digest, file_hash, write_json
+from ..util import cached_record, command, digest, file_hash, write_json
+
+SAMPLE_VERSION = "sample-v2"
 
 
-def sample(asset, span, directory, count=8, long_edge=512):
+class EvidenceError(ValueError):
+    """Source evidence is unavailable or no longer matches the inspected frames."""
+
+
+def restore_frame(asset, frame, directory, long_edge):
+    """Verify a stored reference after a checkpoint. Never silently substitute a new image."""
+    try:
+        if Path(frame.path).is_file() and file_hash(frame.path) == frame.sha256:
+            return frame
+        if file_hash(asset.path) != asset.sha256:
+            raise EvidenceError("Source content changed since ingest")
+        restored = sample_at(asset, frame.actual_pts, directory, long_edge)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise EvidenceError(
+            f"Cannot restore {asset.asset_id} at PTS {frame.actual_pts}: {exc}"
+        ) from exc
+    if restored.sha256 != frame.sha256:
+        raise EvidenceError(
+            f"{asset.asset_id} at PTS {frame.actual_pts}: image changed since inspection"
+        )
+    return restored
+
+
+def seek_before(asset, pts):
+    """Seek coarsely, leaving a frame for rounding. trim uses original video PTS."""
+    offset = (pts - asset.start_pts) * asset.time_base.value
+    return f"{max(0, float(offset - 1 / asset.fps.value)):.9f}"
+
+
+def source_frames(config, fallback):
+    """Share only source JPEGs within a workspace. Run-specific decisions stay local."""
+    if not hasattr(config, "path_for"):
+        return Path(fallback)
+    return config.path_for("run_root") / "visual_bank" / "frames"
+
+
+def sample(asset, span, directory, count=8, long_edge=512, stats=None):
+    return sample_midpoints(asset, span, directory, min(count, 8), long_edge, stats)
+
+
+def sample_midpoints(asset, span, directory, count, long_edge, stats=None):
+    """Extract evenly spaced source frames, capped by the number of available frames."""
+    if count < 1:
+        raise ValueError("Frame count must be positive")
     validate_span(asset, span)
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
     step = int(1 / asset.fps.value / asset.time_base.value)
     frame_count = (span.out_pts - span.in_pts) // step
-    count = min(count, frame_count, 8)
+    count = min(count, frame_count)
     # Midpoints avoid sampling the next shot at an exclusive endpoint.
     points = [span.in_pts + ((2 * i + 1) * frame_count // (2 * count)) * step for i in range(count)]
-    result = []
-    for pts in points:
-        key = digest([asset.sha256, pts, long_edge, "sample-v1"])
-        image = directory / f"{key[:24]}.jpg"
-        meta = image.with_suffix(".json")
-        if meta.exists() and image.exists():
-            evidence = Evidence.model_validate_json(meta.read_text())
-            if file_hash(image) == evidence.sha256:
-                result.append(evidence)
-                continue
-        seconds = float((pts - asset.start_pts) * asset.time_base.value)
-        filt = f"showinfo,scale=w='min({long_edge},iw)':h='min({long_edge},ih)':force_original_aspect_ratio=decrease"
+    return [sample_at(asset, pts, directory, long_edge, stats) for pts in points]
+
+
+def sample_at(asset, pts, directory, long_edge, stats=None):
+    """Return the requested CFR frame. Publish the verified image before its metadata."""
+    step = 1 / asset.fps.value / asset.time_base.value
+    if (
+        not asset.cfr_verified
+        or not asset.start_pts <= pts < asset.end_pts
+        or (pts - asset.start_pts) % step
+    ):
+        raise ValueError("Sample must be on the source frame grid")
+    key = digest([asset.sha256, pts, long_edge, SAMPLE_VERSION])
+    image = Path(directory) / f"{key[:24]}.jpg"
+    meta = image.with_suffix(".json")
+    try:
+        frame = Evidence.model_validate_json(meta.read_bytes())
+        if (
+            Path(frame.path) == image
+            and frame.requested_pts == frame.actual_pts == pts
+            and file_hash(image) == frame.sha256
+        ):
+            if stats is not None:
+                stats["reused"] += 1
+            return frame
+    except (FileNotFoundError, ValueError):
+        pass
+    image.parent.mkdir(parents=True, exist_ok=True)
+    tmp = image.with_name(f".{image.stem}.{uuid4().hex}.jpg")
+    try:
+        filt = (
+            f"trim=start_pts={pts},showinfo,"
+            f"scale=w='min({long_edge},iw)':h='min({long_edge},ih)':force_original_aspect_ratio=decrease"
+        )
         run = command(
             [
                 "ffmpeg",
@@ -40,7 +105,7 @@ def sample(asset, span, directory, count=8, long_edge=512):
                 "-threads",
                 "2",
                 "-ss",
-                f"{seconds:.9f}",
+                seek_before(asset, pts),
                 "-copyts",
                 "-i",
                 asset.path,
@@ -52,7 +117,7 @@ def sample(asset, span, directory, count=8, long_edge=512):
                 "1",
                 "-threads",
                 "2",
-                str(image),
+                str(tmp),
             ],
             log=image.with_suffix(".log"),
         )
@@ -60,14 +125,18 @@ def sample(asset, span, directory, count=8, long_edge=512):
         if not matches:
             raise RuntimeError("Could not verify actual sampled source PTS")
         actual = int(matches[0])
-        if not span.in_pts <= actual < span.out_pts:
-            raise RuntimeError(f"Sample PTS {actual} outside requested interval")
+        if actual != pts:
+            raise RuntimeError(f"Sample PTS {actual} differs from requested PTS {pts}")
         evidence = Evidence(
-            path=str(image), sha256=file_hash(image), requested_pts=pts, actual_pts=actual
+            path=str(image), sha256=file_hash(tmp), requested_pts=pts, actual_pts=actual
         )
+        tmp.replace(image)
         write_json(meta, evidence)
-        result.append(evidence)
-    return result
+        if stats is not None:
+            stats["extracted"] += 1
+        return evidence
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def make_proxy(asset, span, directory):
@@ -75,15 +144,18 @@ def make_proxy(asset, span, directory):
     validate_span(asset, span)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    key = digest([asset.sha256, span.model_dump(), "proxy-v1"])
+    key = digest([asset.sha256, span.model_dump(), "proxy-v2"])
     output = directory / f"{key[:24]}.mp4"
     meta = output.with_suffix(".json")
-    if output.exists() and meta.exists():
-        record = json.loads(meta.read_text())
-        if file_hash(output) == record["sha256"]:
-            return record
-    start = float((span.in_pts - asset.start_pts) * asset.time_base.value)
-    duration = float((span.out_pts - span.in_pts) * asset.time_base.value)
+    record = cached_record(meta)
+    if (
+        output.is_file()
+        and record.get("path") == str(output)
+        and record.get("source_span") == span.model_dump()
+        and record.get("source_time_base") == asset.time_base.model_dump()
+        and file_hash(output) == record.get("sha256")
+    ):
+        return record
     command(
         [
             "ffmpeg",
@@ -93,16 +165,15 @@ def make_proxy(asset, span, directory):
             "-threads",
             "2",
             "-ss",
-            f"{start:.9f}",
+            seek_before(asset, span.in_pts),
+            "-copyts",
             "-i",
             asset.path,
-            "-t",
-            f"{duration:.9f}",
             "-map",
             "0:v:0",
             "-an",
             "-vf",
-            "scale=512:-2,fps=15,setpts=PTS-STARTPTS",
+            f"trim=start_pts={span.in_pts}:end_pts={span.out_pts},setpts=PTS-STARTPTS,scale=512:-2,fps=15",
             "-c:v",
             "libx264",
             "-preset",

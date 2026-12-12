@@ -27,6 +27,7 @@ class Rational(Contract):
 class OutputSpec(Contract):
     width: int = 1280
     height: int = 720
+    canvas_policy: Literal["fixed", "match_selected_sources"] = "fixed"
     fps_num: int = 30
     fps_den: int = 1
     video_codec: Literal["libx264"] = "libx264"
@@ -46,6 +47,9 @@ class OutputSpec(Contract):
 
 
 class EditingBrief(Contract):
+    operation: Literal[
+        "auto", "free_edit", "order_sources", "assemble_storyboard", "remove_freezes"
+    ] = "auto"
     theme: str = Field(min_length=1)
     target_seconds: float = Field(default=60, gt=0)
     min_seconds: float = Field(default=30, gt=0)
@@ -54,6 +58,7 @@ class EditingBrief(Contract):
     forbidden: list[str] = Field(default_factory=list)
     audio_policy: Literal["original", "mute"] = "original"
     speech_centric: bool = False
+    storyboard: list[str] = Field(default_factory=list, max_length=20)
 
     @model_validator(mode="after")
     def duration_range(self):

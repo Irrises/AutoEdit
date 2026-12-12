@@ -2,6 +2,7 @@
 
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 from pydantic import ValidationError
@@ -19,6 +20,10 @@ SYSTEM = (
 )
 
 
+def structured_prompt(prompt, schema):
+    return prompt + "\nReturn JSON matching this schema: " + canonical(schema.model_json_schema())
+
+
 class ModelClient:
     def __init__(self, config, store, run_id, directory):
         self.config = config
@@ -33,22 +38,33 @@ class ModelClient:
         evidence = evidence or []
         if len(evidence) > 8:
             raise ValueError("At most eight evidence frames per model request")
-        key = digest(
-            [
-                self.run_id,
-                role,
-                prompt,
-                schema.model_json_schema(),
-                [e.model_dump() for e in evidence],
-                backend["model"],
-                backend["base_url"],
-                backend["protocol"],
-                PROMPT_VERSION,
-            ]
+        # A review needs a verified preview hash as well as the actual model input.
+        # The reviewer owns that cache. A run-local hit must never mask a new preview.
+        local_cache = role != "reviewer"
+        key = (
+            digest(
+                [
+                    self.run_id,
+                    role,
+                    prompt,
+                    schema.model_json_schema(),
+                    [e.model_dump() for e in evidence],
+                    backend["model"],
+                    backend["base_url"],
+                    backend["protocol"],
+                    backend.get("extras", {}),
+                    SYSTEM,
+                    PROMPT_VERSION,
+                ]
+            )
+            if local_cache
+            else uuid4().hex
         )
-        cached = self.store.db.execute(
-            "SELECT body FROM model_cache WHERE key=?", (key,)
-        ).fetchone()
+        cached = (
+            self.store.db.execute("SELECT body FROM model_cache WHERE key=?", (key,)).fetchone()
+            if local_cache
+            else None
+        )
         if cached:
             try:
                 result = schema.model_validate_json(cached[0])
@@ -58,10 +74,7 @@ class ModelClient:
             except ValueError:
                 # Older receipts may predate semantic validation of frame references.
                 pass
-        schema_instruction = "\nReturn JSON matching this schema: " + canonical(
-            schema.model_json_schema()
-        )
-        text = prompt + schema_instruction
+        initial_text = text = structured_prompt(prompt, schema)
         max_tokens = (
             min(backend["max_tokens"], 512) if role == "retrieval" else backend["max_tokens"]
         )
@@ -100,7 +113,7 @@ class ModelClient:
                     )
                     response.raise_for_status()
                     body = response.json()
-                usage = body.get("usage", {})
+                usage = (body.get("usage") or {}) if isinstance(body, dict) else {}
                 receipt["response"] = body
                 receipt["output_token_limit"] = max_tokens
                 try:
@@ -111,9 +124,10 @@ class ModelClient:
                 result = schema.model_validate_json(answer)
                 if validate is not None:
                     validate(result)
-                self.store.db.execute(
-                    "INSERT OR REPLACE INTO model_cache VALUES (?,?)", (key, canonical(result))
-                )
+                if local_cache:
+                    self.store.db.execute(
+                        "INSERT OR REPLACE INTO model_cache VALUES (?,?)", (key, canonical(result))
+                    )
                 return result
             except (httpx.HTTPError, ValidationError, ValueError, KeyError) as exc:
                 error = type(exc).__name__ + ": " + str(exc)[:1200]
@@ -133,8 +147,7 @@ class ModelClient:
                 if attempt == self.config.budgets.max_transient_retries:
                     raise
                 text = (
-                    prompt
-                    + schema_instruction
+                    initial_text
                     + "\nPrevious response failed validation. Return a complete object matching the schema: "
                     + error
                 )

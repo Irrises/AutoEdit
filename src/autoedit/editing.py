@@ -127,9 +127,12 @@ def validate_proposal(proposal, story, packages, assets, output):
             if not any(
                 c.span.asset_id == clip.span.asset_id
                 and c.span.in_pts <= clip.span.in_pts < clip.span.out_pts <= c.span.out_pts
+                and all(clip.span.in_pts <= pts < clip.span.out_pts for pts in c.required_pts)
                 for c in package.candidates
             ):
-                raise ValueError("Proposed clip is outside its inspected beat candidates")
+                raise ValueError(
+                    "Proposed clip is outside its inspected beat candidates or lost required evidence"
+                )
         for previous in proposal.clips[:i]:
             if previous.span.asset_id == clip.span.asset_id and max(
                 previous.span.in_pts, clip.span.in_pts

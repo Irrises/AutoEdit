@@ -58,16 +58,34 @@ def build_request(backend, instructions, text, schema, evidence, max_tokens):
 
 
 def response_text(protocol, body):
+    if not isinstance(body, dict):
+        raise ValueError("Expected an object in the model response")
     if (body.get("incomplete_details") or {}).get("reason") == "max_output_tokens":
         raise OutputTruncated("Response exhausted the output budget before returning complete JSON")
     if protocol == "chat_completions":
-        choice = body["choices"][0]
-        if choice["finish_reason"] == "length":
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ValueError("Missing chat completion choice")
+        choice = choices[0]
+        if choice.get("finish_reason") == "length":
             raise OutputTruncated("Structured output exceeded output token budget")
-        return choice["message"]["content"]
-    return "".join(
-        item["text"]
-        for output in body.get("output", [])
-        for item in output.get("content", [])
-        if item.get("type") == "output_text"
-    )
+        message = choice.get("message")
+        text = message.get("content") if isinstance(message, dict) else None
+    else:
+        if body.get("status") not in (None, "completed"):
+            raise ValueError("Incomplete model response")
+        output = body.get("output")
+        if not isinstance(output, list):
+            raise ValueError("Missing response output")
+        text = "".join(
+            item["text"]
+            for entry in output
+            if isinstance(entry, dict) and isinstance(entry.get("content"), list)
+            for item in entry["content"]
+            if isinstance(item, dict)
+            and item.get("type") == "output_text"
+            and isinstance(item.get("text"), str)
+        )
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Model returned no structured text")
+    return text

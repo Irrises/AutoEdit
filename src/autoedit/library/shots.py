@@ -72,8 +72,16 @@ class ShotDetector:
             return []
         key = digest(["source-cuts-v1", self.identity, asset.sha256])
         path = cache_dir / f"{key}.json"
-        if path.is_file():
-            return json.loads(path.read_text(encoding="utf-8"))
+        try:
+            cuts = json.loads(path.read_bytes())
+        except (FileNotFoundError, ValueError):
+            cuts = None
+        if (
+            isinstance(cuts, list)
+            and all(type(c) is int and 0 < c < asset.frame_count for c in cuts)
+            and all(left < right for left, right in pairwise(cuts))
+        ):
+            return cuts
         if self.name == "adaptive":
             cuts = adaptive_cuts(asset)
         else:

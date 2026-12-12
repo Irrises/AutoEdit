@@ -1,12 +1,22 @@
 import os
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import yaml
 from dotenv import load_dotenv
 from pydantic import Field
 
 from .schemas import Contract, OutputSpec
+
+
+def service_endpoint(endpoint, service_id, field):
+    """Only a named loopback relay may change its ephemeral port without a cache miss."""
+    if service_id is not None and (not isinstance(service_id, str) or not service_id.strip()):
+        raise ValueError(f"{field} must be a nonempty string")
+    url = urlsplit(endpoint)
+    if service_id and url.hostname in {"localhost", "127.0.0.1", "::1"}:
+        return url.scheme, url.hostname, url.path
+    return endpoint
 
 
 class Budgets(Contract):
@@ -18,6 +28,16 @@ class Budgets(Contract):
     max_transient_retries: int = Field(default=2, ge=0, le=2)
     wall_time_seconds: int = Field(default=3600, gt=0)
     exhaustion_status: str = "needs_review"
+
+
+AGENT_ROUTES = {
+    "library": ("library", "library"),
+    "director": ("reason", "director"),
+    "retrieval": ("reason", "retrieval"),
+    "retrieval_observe": ("observe", "retrieval"),
+    "editor": ("reason", "editor"),
+    "reviewer": ("observe", "reviewer"),
+}
 
 
 class Config:
@@ -78,7 +98,12 @@ class Config:
         parsed = urlparse(endpoint)
         if not model or not parsed.hostname or protocol not in ("chat_completions", "responses"):
             raise ValueError(f"Missing/invalid {name} endpoint, model or protocol")
-        if parsed.scheme not in ("http", "https") or parsed.username or parsed.query:
+        if (
+            parsed.scheme not in ("http", "https")
+            or parsed.username is not None
+            or parsed.query
+            or parsed.fragment
+        ):
             raise ValueError("Endpoint must be HTTP(S) without embedded credentials/query")
         if name == "local" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
             raise ValueError("Local backend requires a loopback endpoint")
@@ -95,14 +120,15 @@ class Config:
             extras=cfg.get("request_extra", {}) if name == "local" else {},
         )
 
-    def snapshot(self):
+    def resolved_agents(self):
+        result = {}
+        for name, (capability, role) in AGENT_ROUTES.items():
+            provider = self.backend(capability, role)
+            result[name] = {key: provider[key] for key in ("name", "base_url", "model", "protocol")}
+        return result
+
+    def snapshot(self, *, resolve_agents=True):
         snapshot = {**self.data, "profile": self.profile, "config_file": str(self.path)}
-        if self.routing.get("agents"):
-            snapshot["resolved_agents"] = {}
-            for role in self.routing["agents"]:
-                capability = {"library": "library", "reviewer": "observe"}.get(role, "reason")
-                provider = self.backend(capability, role)
-                snapshot["resolved_agents"][role] = {
-                    key: provider[key] for key in ("name", "base_url", "model", "protocol")
-                }
+        if resolve_agents:
+            snapshot["resolved_agents"] = self.resolved_agents()
         return snapshot

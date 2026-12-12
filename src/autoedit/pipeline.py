@@ -12,8 +12,9 @@ from .schemas import (
     EditingBrief,
 )
 from .store import Store
-from .util import digest, write_json
+from .util import digest, file_hash, write_json
 from .workflow.graph import build_graph
+from .workflow.operations import needs_speech_analysis, resolve_operation
 from .workflow.state import State
 
 __all__ = ["State", "build_graph", "execute"]
@@ -42,7 +43,19 @@ def execute(
             raise ValueError(
                 f"Legacy checkpoint: use AutoEdit {revision} to resume it, or start a new run ID"
             )
-        if manifest["config_digest"] != digest(config.snapshot()):
+        snapshot = config.snapshot(resolve_agents=not manifest.get("model_free", False))
+        if manifest["config_digest"] != digest(snapshot):
+            # Pre-routing snapshots did not record all models. Compare the fields
+            # they actually persisted, including any recorded provider overrides.
+            original = json.loads((directory / "config.json").read_text())
+            if manifest.get("resolved_routes") or digest(original) != manifest["config_digest"]:
+                raise ValueError("Configuration changed since run; use the original profile/config")
+            keys = original.get("resolved_agents", {})
+            if keys:
+                snapshot["resolved_agents"] = {k: snapshot["resolved_agents"].get(k) for k in keys}
+            else:
+                snapshot.pop("resolved_agents", None)
+        if manifest["config_digest"] != digest(snapshot):
             raise ValueError(
                 "Configuration changed since run; resume requires the original profile/config"
             )
@@ -50,20 +63,27 @@ def execute(
         if manifest_path.exists():
             raise ValueError("Run already exists; use resume")
         brief = EditingBrief.model_validate_json(Path(brief_path).read_text())
+        paths = [str(Path(p).resolve(strict=True)) for p in inputs]
+        model_free = (
+            needs_speech_analysis(brief) or resolve_operation(brief, len(paths)) == "remove_freezes"
+        )
+        snapshot = config.snapshot(resolve_agents=not model_free)
         manifest = {
             "workflow_version": 3,
             "run_id": run_id,
-            "brief": brief.model_dump(),
-            "inputs": [str(Path(p).resolve(strict=True)) for p in inputs],
+            "brief": brief.model_dump(exclude_unset=True),
+            "inputs": paths,
+            "model_free": model_free,
+            "resolved_routes": not model_free,
             "start": start,
             "end": end,
-            "config_digest": digest(config.snapshot()),
+            "config_digest": digest(snapshot),
             "profile": config.profile,
         }
         write_json(manifest_path, manifest)
-        write_json(directory / "config.json", config.snapshot())
+        write_json(directory / "config.json", snapshot)
     store = Store(config.path_for("project_database"))
-    store.start_run(run_id)
+    started = False
     result = {"run_id": run_id, "directory": str(directory)}
     try:
         with SqliteSaver.from_conn_string(
@@ -74,8 +94,19 @@ def execute(
             )
             (directory / "graph.mmd").write_text(graph.get_graph().draw_mermaid())
             invoke_config = {"configurable": {"thread_id": run_id}, "recursion_limit": 120}
-            if resume and not graph.get_state(invoke_config).values:
-                raise ValueError("No checkpoint for this run")
+            if resume:
+                saved = graph.get_state(invoke_config)
+                state = saved.values
+                if not state:
+                    raise ValueError("No checkpoint for this run")
+                # Never fill a shared source cache from a replaced file under an old hash.
+                pending = {from_stage} if from_stage else set(saved.next)
+                if pending.intersection({"understand", "director", "retrieval", "editor"}):
+                    for asset in state.get("assets", []):
+                        if file_hash(asset["path"]) != asset["sha256"]:
+                            raise ValueError(
+                                "Source content changed since ingest. Use a new run ID"
+                            )
             if from_stage:
                 predecessors = {
                     "director": "understand",
@@ -87,24 +118,54 @@ def execute(
                     raise ValueError(
                         "Explicit restart supports director/editor/render/reviewer on an existing run"
                     )
-                state = graph.get_state(invoke_config).values
                 required = {
                     "director": "library",
                     "editor": "packages",
                     "render": "timeline_version",
                     "reviewer": "artifact",
                 }[from_stage]
-                if required not in state:
+                if state.get("operation") in {
+                    "order_sources",
+                    "assemble_storyboard",
+                    "remove_freezes",
+                }:
+                    if from_stage == "director":
+                        raise ValueError(
+                            "This operation plans clips at the editor stage; restart from editor"
+                        )
+                    if from_stage == "editor":
+                        ordering = state["operation"] in {"order_sources", "assemble_storyboard"}
+                        predecessors["editor"] = "understand" if ordering else "preprocess"
+                        required = "library" if ordering else "spans"
+                if not state.get(required):
                     raise ValueError("Required previous-stage artifact is missing")
+                reset = {
+                    "status": "running",
+                    "route": from_stage,
+                    "edit_errors": 0,
+                    "feedback": "",
+                    "review": {},
+                    "blocked_edits": {},
+                }
+                if from_stage != "reviewer":
+                    reset["artifact"] = {}
+                if from_stage in {"director", "editor"}:
+                    reset.update(patch={}, timeline_version=0)
+                if from_stage == "director":
+                    reset.update(story={}, packages=[])
                 graph.update_state(
                     invoke_config,
-                    {"status": "running", "route": from_stage, "edit_errors": 0},
+                    reset,
                     as_node=predecessors[from_stage],
                 )
                 write_json(
                     directory / "restart_receipt.json",
                     {"from_stage": from_stage, "budgets_reset": False, "library_reused": True},
                 )
+            store.start_run(run_id)
+            started = True
+            if resume:
+                write_json(directory / "run_report.json", {**result, "status": "running"})
             state = graph.invoke(
                 None
                 if resume
@@ -121,8 +182,9 @@ def execute(
             result.update(
                 status="interrupted" if snapshot.next else state["status"],
                 next_nodes=list(snapshot.next),
+                operation=state.get("operation", "free_edit"),
                 timeline_version=state.get("timeline_version", 0),
-                artifact=state.get("artifact"),
+                artifact=state.get("artifact") or None,
                 feedback=state.get("feedback", ""),
             )
             write_json(directory / "state_snapshot.json", state)
@@ -134,10 +196,12 @@ def execute(
         )
         (directory / "error.log").write_text(traceback.format_exc())
     finally:
-        store.db.execute(
-            "UPDATE runs SET status=? WHERE id=?", (result.get("status", "failed"), run_id)
-        )
-        result["usage"] = store.stats(run_id)
-        write_json(directory / "run_report.json", result)
+        if started or not resume:
+            store.db.execute(
+                "UPDATE runs SET status=? WHERE id=?", (result.get("status", "failed"), run_id)
+            )
+            result["usage"] = store.stats(run_id)
+            result["usage"]["tokens"] = store.token_usage(run_id)
+            write_json(directory / "run_report.json", result)
         store.close()
     return result

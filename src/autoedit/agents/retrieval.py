@@ -6,7 +6,7 @@ from typing import Literal, TypedDict, Union
 from langgraph.graph import END, START, StateGraph
 from pydantic import Field, create_model, model_validator
 
-from ..media import sample
+from ..media.selection import select_frames
 from ..project import validate_span
 from ..schemas import (
     Candidate,
@@ -216,7 +216,9 @@ def retrieve(
                         out_pts=min(bounds.out_pts, span.out_pts + delta),
                     )
                 validate_span(asset, span)
-                evidence = sample(asset, span, directory / "evidence", count=8, long_edge=512)
+                evidence = select_frames(
+                    config, asset, span, directory / "evidence", task.beat.query, long_edge=512
+                )
                 inspected = model.ask(
                     "retrieval_observe",
                     "Inspect the ordered source frames for this need: "

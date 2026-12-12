@@ -1,18 +1,21 @@
-"""Topic-independent visual indexing and retrieval for long raw footage."""
+"""Select and inspect candidate windows for each story beat."""
 
+import json
+from fractions import Fraction
 from pathlib import Path
 
 from pydantic import Field
 
 from ..library.windows import contact_sheet
-from ..media import sample
+from ..media.selection import INSPECTION_EDGE, select_frames
+from ..project import round_frames
 from ..schemas import (
     Candidate,
     CandidatePackage,
     Contract,
 )
 from ..util import canonical, digest, write_json
-from .memory import overview
+from .memory import overview, source_order
 
 
 class Choices(Contract):
@@ -31,7 +34,7 @@ class Inspections(Contract):
 
 
 def retrieve(model, store, brief, story, library, assets, directory):
-    memories = sorted(store.memories(library), key=lambda m: (m.span.asset_id, m.span.in_pts))
+    memories = source_order(store.memories(library), assets)
     by_id = {m.memory_id: m for m in memories}
     summaries = {}
     for m in memories:
@@ -45,6 +48,8 @@ def retrieve(model, store, brief, story, library, assets, directory):
             m.observation.description[:650],
         ]
     packages = []
+    # Keep shared fields first for successive beats. Each full beat appears once in story.
+    shared = {"brief": brief.model_dump(), "story": story.model_dump()}
     # Windows previously considered are a hint only; the editor enforces true source overlap.
     recommended = []
     for beat in story.beats:
@@ -54,26 +59,33 @@ def retrieve(model, store, brief, story, library, assets, directory):
         other_ids = [mid for mid in by_id if mid not in top]
         visible = set(top + overview(other_ids, 24 - len(top)))
         query = (
-            "Select 1–3 source windows to inspect for this beat. Adjacent windows may preserve an action. "
+            "Select 1–3 source windows to inspect for active_beat_id in story.beats. "
+            "Adjacent windows may preserve an action. "
             "Choose enough usable, distinct coverage for the required shot duration. Return [] if absent. "
             "Include alternatives when uncertain. Each index row gives ID, asset, start, available seconds, filename and description. "
             "For beats longer than one window, select multiple usable windows to satisfy the beat minimum. FTS is only a hint. "
             "Avoid competing with other beats for the same footage when possible. "
-            + canonical(
+            + json.dumps(
                 dict(
-                    brief=brief.model_dump(),
-                    story=story.model_dump(),
-                    beat=beat.model_dump(),
+                    **shared,
                     index=[row for mid, row in summaries.items() if mid in visible],
+                    active_beat_id=beat.beat_id,
                     keyword_hits=top,
                     previously_recommended=recommended,
-                )
+                ),
+                ensure_ascii=False,
+                separators=(",", ":"),
             )
         )
-        choices = model.ask("retrieval", query, Choices)
-        ids = list(dict.fromkeys(choices.window_ids))
-        if any(mid not in visible for mid in ids):
-            raise ValueError("Retrieval selected a window outside the supplied index")
+
+        def valid_choices(answer):
+            if not set(answer.window_ids) <= visible:
+                raise ValueError(f"Use only supplied window IDs: {sorted(visible)}")
+            if len(set(answer.window_ids)) != len(answer.window_ids):
+                raise ValueError("Return distinct window IDs")
+
+        choices = model.ask("retrieval", query, Choices, validate=valid_choices)
+        ids = choices.window_ids
         store.consume(model.run_id, "tool", model.config.budgets)
         candidates = []
         if ids:
@@ -82,12 +94,21 @@ def retrieve(model, store, brief, story, library, assets, directory):
             for mid in ids:
                 mem = by_id[mid]
                 a = assets[mem.span.asset_id]
-                frames = sample(a, mem.span, folder / "frames", count=8, long_edge=800)
+                frames = select_frames(
+                    model.config,
+                    a,
+                    mem.span,
+                    folder / "frames",
+                    beat.query,
+                    long_edge=INSPECTION_EDGE,
+                )
                 evidence[mid] = frames
-                # Two rows of four columns keep source frames legible. Row suffix specifies index offset.
+                # Use the same sample numbers in both strips and in the editor.
                 observations.append(contact_sheet([(mid + " A", a, frames[:4])], folder))
                 if len(frames) > 4:
-                    observations.append(contact_sheet([(mid + " B", a, frames[4:])], folder))
+                    observations.append(
+                        contact_sheet([(mid + " B", a, frames[4:])], folder, index_offset=4)
+                    )
 
             def valid_frames(result):
                 seen = set()
@@ -97,11 +118,13 @@ def retrieve(model, store, brief, story, library, assets, directory):
                         raise ValueError(
                             f"Choose each supplied window ID at most once: {list(evidence)}"
                         )
-                    if not item.keep_frames or any(
-                        not 0 <= index < len(evidence[mid]) for index in item.keep_frames
+                    if (
+                        not item.keep_frames
+                        or len(set(item.keep_frames)) != len(item.keep_frames)
+                        or any(not 0 <= index < len(evidence[mid]) for index in item.keep_frames)
                     ):
                         raise ValueError(
-                            f"For {mid} choose 1–3 frame indices between 0 and {len(evidence[mid]) - 1}"
+                            f"For {mid} choose 1–3 distinct frame indices between 0 and {len(evidence[mid]) - 1}"
                         )
                     seen.add(mid)
 
@@ -109,8 +132,8 @@ def retrieve(model, store, brief, story, library, assets, directory):
                 "retrieval_observe",
                 "Inspect source images for the specified beat. Only return windows with useful visible evidence. "
                 "For each, give a concise reason and 1–3 frame indices that must survive a trim of THAT window. "
-                "A labels #0–3 map to indices 0–3; B labels #0–3 map to indices 4–7. "
-                "Use the minimum span needed to show the evidence; do not choose a credit, black frame or unrelated "
+                "Use the printed sample numbers directly (A: #0–3, B: #4–7). "
+                "Use the minimum span needed to show the evidence. Do not choose a credit, black frame or unrelated "
                 "reaction as an anchor. Name visible continuity issues and mention approximate good handles. "
                 "Do not require every candidate to establish the entire beat on its own. "
                 + canonical(dict(beat=beat.model_dump(), window_ids=ids)),
@@ -134,11 +157,19 @@ def retrieve(model, store, brief, story, library, assets, directory):
                     )
                 )
         recommended.extend(c.memory_id for c in candidates)
-        seconds = sum(
-            (c.span.out_pts - c.span.in_pts) * assets[c.span.asset_id].time_base.value
+        output = model.config.output
+        fps = Fraction(output.fps_num, output.fps_den)
+        frames = sum(
+            round_frames(
+                (c.span.out_pts - c.span.in_pts) * assets[c.span.asset_id].time_base.value * fps
+            )
             for c in candidates
         )
-        enough = bool(candidates) and float(seconds) + 1 / 30 >= beat.min_seconds
+        seconds = frames / fps
+        enough = (
+            bool(candidates)
+            and frames + Fraction(1, 10**9) >= Fraction(str(beat.min_seconds)) * fps
+        )
         gaps = (
             []
             if enough

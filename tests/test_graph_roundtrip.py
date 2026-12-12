@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from autoedit.config import Config
+from autoedit.media import ingest
 from autoedit.models import ModelClient
 from autoedit.pipeline import execute
 from autoedit.project import ProjectService, source_at_frame
@@ -68,11 +69,12 @@ def test_free_brief_commit_resume_and_trace(tmp_path, monkeypatch, entry, profil
         roles.append(role)
         if role == "caption":
             window_ids = json.loads(prompt.split("Required rows: ")[1])
-            name = ["red", "blue"][len(windows)]
-            windows[name] = window_ids[0]
+            name = ["red", "blue"][roles.count("caption") - 1]
             output = {"windows": [{"window_id": window_ids[0], "description": name}]}
         elif role == "director":
             assert "blue.mp4" in prompt and "red.mp4" in prompt
+            rows = json.loads(prompt.split("\nLibrary overview=")[1].split("\nFeedback=")[0])
+            assert [row["description"] for row in rows] == ["red", "blue"]
             output = {
                 "rationale": "one color change",
                 "beats": [
@@ -80,23 +82,38 @@ def test_free_brief_commit_resume_and_trace(tmp_path, monkeypatch, entry, profil
                         "beat_id": "change",
                         "purpose": "warm up",
                         "query": "blue then red",
-                        "min_seconds": 2,
-                        "max_seconds": 2,
+                        "min_seconds": 14,
+                        "max_seconds": 16,
                     }
                 ],
             }
         elif role == "retrieval":
+            catalog = json.loads(prompt[prompt.index("{") :])
+            assert catalog["active_beat_id"] == "change"
+            assert list(catalog)[:3] == ["brief", "story", "index"]
+            assert prompt.count("blue then red") == 1
+            windows.update({Path(row[4]).stem: row[0] for row in catalog["index"]})
+            assert list(windows) == ["red", "blue"]
             output = {"window_ids": [windows["blue"], windows["red"]]}
         elif role == "retrieval_observe":
-            assert evidence
+            labels = [
+                label["source_index"]
+                for sheet in evidence
+                for label in json.loads(Path(sheet.path).with_suffix(".json").read_text())
+            ]
+            assert labels == list(range(8)) * 2
             output = {
                 "accepted": [
-                    {"window_id": windows[name], "reason": name, "keep_frames": [0]}
+                    {"window_id": windows[name], "reason": name, "keep_frames": [1, 3, 7]}
                     for name in ("blue", "red")
                 ]
             }
         elif role == "editor":
             assert evidence
+            labels = json.loads(Path(evidence[0].path).with_suffix(".json").read_text())
+            assert len(labels) == 8
+            assert [x["source_index"] for x in labels if x["required"]] == [1, 3, 7] * 2
+            assert all(x["beat_id"] == "change" for x in labels)
             output = {
                 "rationale": "color change",
                 "clips": [
@@ -126,6 +143,24 @@ def test_free_brief_commit_resume_and_trace(tmp_path, monkeypatch, entry, profil
         job = "example"
         first = execute(Config(), job, brief, sources, stop_after="commit")
         assert first["status"] == "interrupted" and roles == before_review
+        if profile == "local":
+            # A later upload of identical content must not redirect this job's render.
+            copy = tmp_path / "upload.mp4"
+            copy.write_bytes(sources[0].read_bytes())
+            store = Store(Config().path_for("project_database"))
+            try:
+                other = ingest(copy, tmp_path / "other", store)
+                assert store.asset(other.asset_id).path == str(copy)
+                assert store.asset(other.asset_id, job).path == str(sources[0])
+            finally:
+                store.close()
+            copy.unlink()
+            original = sources[0].read_bytes()
+            sources[0].write_bytes(sources[1].read_bytes())
+            stale = execute(Config(), job, resume=True, from_stage="editor")
+            assert stale["status"] == "failed" and "Source content changed" in stale["error"]
+            assert roles == before_review
+            sources[0].write_bytes(original)
         done = execute(Config(), job, resume=True)
     else:
         from starlette.testclient import TestClient
@@ -183,12 +218,15 @@ def test_free_brief_commit_resume_and_trace(tmp_path, monkeypatch, entry, profil
     assert segmentation["detector"] == "adaptive"
     assert all(asset["windows"] == [asset["source_span"]] for asset in segmentation["assets"])
     assert Path(done["directory"], "final.mp4").is_file()
+    receipt = json.loads(Path(done["directory"], "director_timing_01.json").read_text())
+    assert receipt["proposed"]["beats"][0]["min_seconds"] == 14
+    assert receipt["adjusted"]["beats"][0]["max_seconds"] == 2
     store = Store(Config().path_for("project_database"))
     try:
         timeline = ProjectService(store).current(job)
         assert timeline.total_frames == 60
         mapped = [source_at_frame(timeline, store, frame) for frame in (29, 30)]
-        assert [Path(store.asset(m["asset_id"]).path).name for m in mapped] == [
+        assert [Path(store.asset(m["asset_id"], job).path).name for m in mapped] == [
             "blue.mp4",
             "red.mp4",
         ]

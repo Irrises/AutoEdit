@@ -73,6 +73,10 @@ def test_known_cut_fixed_window_ablation_and_cache(tmp_path, monkeypatch):
     mid = asset.start_pts + (asset.end_pts - asset.start_pts) // 2
     _, windows = shots.shot_windows(asset, region, cuts, 16)
     assert [(w.in_pts, w.out_pts) for w in windows] == [(region.in_pts, mid), (mid, region.out_pts)]
+    marker = next(cache_dir.glob("*.json"))
+    for broken in ("{", "[30, 30]", "[55, 3]", "[true]", "[1000]"):
+        marker.write_text(broken)
+        assert detector.source_cuts(asset, cache_dir) == cuts
     monkeypatch.setattr(shots, "adaptive_cuts", lambda _: pytest.fail("unexpected second decode"))
     assert detector.source_cuts(asset, cache_dir) == cuts
     fixed = shots.ShotDetector({"detector": "none"}, tmp_path)

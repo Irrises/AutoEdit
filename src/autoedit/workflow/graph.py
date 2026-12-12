@@ -1,5 +1,6 @@
 """Topology, node budgets and checkpoint boundaries."""
 
+from dataclasses import replace
 from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
@@ -36,15 +37,28 @@ def build_graph(config, store, run_id, directory, manifest, checkpointer=None, s
             store.check_time(run_id, config.budgets)
             write_json(
                 directory / "progress.json",
-                {"stage": node.__name__, "run_id": run_id, "stats": store.stats(run_id)},
+                {
+                    "stage": node.__name__,
+                    "run_id": run_id,
+                    "operation": state.get("operation", ctx.brief.operation),
+                    "stats": store.stats(run_id),
+                },
             )
             print(f"[{run_id}] {node.__name__}", flush=True)
+            if node is not preprocess and "effective_brief" in state:
+                brief = EditingBrief.model_validate(state["effective_brief"])
+                return node(replace(ctx, brief=brief), state)
             return node(ctx, state)
 
         return run_node
 
     def stop(state):
         return {"status": "needs_review"}
+
+    def after_preprocess(state):
+        if state.get("status") == "needs_review":
+            return "stop"
+        return "editor" if state.get("operation") == "remove_freezes" else "understand"
 
     graph = StateGraph(State)
     for name, func in {
@@ -62,16 +76,26 @@ def build_graph(config, store, run_id, directory, manifest, checkpointer=None, s
     graph.add_node("stop", stop)
     for left, right in [
         (START, "preprocess"),
-        ("preprocess", "understand"),
-        ("understand", "director"),
-        ("director", "retrieval"),
         ("commit", "render"),
         ("render", "reviewer"),
         ("deliver", END),
         ("stop", END),
     ]:
         graph.add_edge(left, right)
+    graph.add_conditional_edges(
+        "preprocess",
+        after_preprocess,
+        ["stop", "understand", "editor"],
+    )
+    graph.add_conditional_edges(
+        "understand",
+        lambda state: "editor"
+        if state.get("operation") in {"order_sources", "assemble_storyboard"}
+        else "director",
+        ["director", "editor"],
+    )
     for node, targets in [
+        ("director", ["retrieval", "stop"]),
         ("retrieval", ["director", "editor", "stop"]),
         ("editor", ["editor", "commit", "stop"]),
         ("reviewer", ["director", "editor", "deliver", "stop"]),

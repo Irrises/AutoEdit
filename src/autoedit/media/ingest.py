@@ -4,25 +4,40 @@ import json
 from pathlib import Path
 
 from ..schemas import Asset, Rational
-from ..util import command, file_hash, write_json
+from ..util import cached_record, command, digest, file_hash, write_json
 
 
 def ffprobe(path, *extra):
     return json.loads(command(["ffprobe", "-v", "error", *extra, "-of", "json", str(path)]).stdout)
 
 
-def ingest(path, directory, store):
+def ingest(path, directory, store, *, cache_dir=None):
+    """Reuse verified source metadata while keeping the current run's names and paths."""
     path = Path(path).resolve(strict=True)
     directory = Path(directory)
     sha = file_hash(path)
     aid = "a_" + sha[:20]
     probe_path = directory / f"{aid}_probe.json"
-    if probe_path.exists():
-        record = json.loads(probe_path.read_text())
-        asset = Asset.model_validate(record["asset"])
-        asset.path = str(path)
-        store.register(asset)
-        return asset
+    cache = Path(cache_dir) / f"{sha}.json" if cache_dir else probe_path
+    record = cached_record(cache)
+    signature = record.pop("probe_digest", None)
+    reused = signature == digest(["cfr-probe-v1", sha, record])
+    if reused:
+        record["asset"].update(path=str(path), probe_path=str(probe_path))
+        record["ffprobe"].get("format", {})["filename"] = str(path)
+    else:
+        record = _probe(path, sha, aid, probe_path)
+    asset = Asset.model_validate(record["asset"])
+    record["probe_digest"] = digest(["cfr-probe-v1", sha, record])
+    if not reused and cache != probe_path:
+        write_json(cache, record)
+    if cache != probe_path or not reused or signature != record["probe_digest"]:
+        write_json(probe_path, record)
+    store.register(asset)
+    return asset
+
+
+def _probe(path, sha, aid, probe_path):
     data = ffprobe(path, "-show_streams", "-show_format")
     videos = [s for s in data["streams"] if s["codec_type"] == "video"]
     if len(videos) != 1:
@@ -62,17 +77,12 @@ def ingest(path, directory, store):
         cfr_verified=True,
         probe_path=str(probe_path),
     )
-    write_json(
-        probe_path,
-        {
-            "asset": asset.model_dump(),
-            "ffprobe": data,
-            "cfr_validation": {
-                "method": "all_video_packet_pts_sorted",
-                "packet_count": len(points),
-                "step_pts": int(step),
-            },
+    return {
+        "asset": asset.model_dump(),
+        "ffprobe": data,
+        "cfr_validation": {
+            "method": "all_video_packet_pts_sorted",
+            "packet_count": len(points),
+            "step_pts": int(step),
         },
-    )
-    store.register(asset)
-    return asset
+    }
